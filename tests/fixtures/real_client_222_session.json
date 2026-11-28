@@ -1,0 +1,93 @@
+{
+ "_provenance": "One live 2.22 ENCRYPT_GEN_5 session recorded from a real client (key 58): client frames 2-13 (the login frame, which holds credentials, is omitted) and server frames 2-8 of the capture (indices 1-7 here). Source: tests/Capture222.inc in the third-party 2.22 client reproduction under third-party/ (its 2.22 GNW03014 directory, repo commit 6c97ad5a24acfcc3cafdc1ba739fa42f0ac6ac4f, Apache-2.0, see its LICENSE). Server frame 1 (index 0) is dropped entirely because its decoded text is third-party server banner text that the naming policy keeps out of our repos. To keep the later server frames decodable, server_seed_iterator is the server-direction LCG iterator after frame 1, obtained by decoding that frame with key 58 and reading the cipher state; no byte of the frame is kept. Each frame is the body after the u16be length: compression-type byte, then the cipher-applied body. Client plaintexts are the recorded decoded bodies; server frames carry the recorded decoded length and bzip2-style CRC.",
+ "_license": "Apache-2.0",
+ "key": 58,
+ "server_seed_iterator": 2726622992,
+ "client_frames": [
+  {
+   "wire": "02175dbfb1b8a85c3d545ea5f65df8128989fe9bc5e6",
+   "plain": "45456e676c6973680a47250e4d0f962b03ede6310a"
+  },
+  {
+   "wire": "04aebbd76843760a4a6f2f7b20aa458006cf4b4d2cc9cc4bd72bc84be7724295c9c84cc1219397af50905b8c4da6a800a6c528bd48afc2d6d800cca80432f44cb99414348a4b4a934058bb37233531c500a4545749414bc5c8c8c45e4141c1512144dd352f1d685c46b64a79665e4a8e82660b9785261700c3483c13",
+   "plain": "42267732218d706c69737469636f6e656174696e672e706e670a42267732218d706c69737469636f6e686964696e672e706e670a42267732218d706c69737469636f6e6e6f20706d732e706e670a42267732218d706c69737469636f6e7270696e672e706e670a3267722e783d33300a3267722e793d33302e350a22202873747562737475622b8d68656164302e706e672d22202a243232343f20202041205427456e676c6973686b2477696e646c2029840a38290a"
+  },
+  {
+   "wire": "02f6e798",
+   "plain": "38290a"
+  },
+  {
+   "wire": "02786bfa",
+   "plain": "38290a"
+  },
+  {
+   "wire": "023c6bfa87c3349264202c414eeda2f47f",
+   "plain": "462020205f556c6566746d6f7573650a"
+  },
+  {
+   "wire": "021347e9ea1604a68378537b2c264df2ee4f5610973e0794",
+   "plain": "213f42222225452546255525560a222a2573776f72640a"
+  },
+  {
+   "wire": "02940a8fd5ac1780ab",
+   "plain": "222a2469646c650a"
+  },
+  {
+   "wire": "021aa284",
+   "plain": "38290a"
+  },
+  {
+   "wire": "02dc169c",
+   "plain": "38290a"
+  },
+  {
+   "wire": "028391645f",
+   "plain": "2d5e640a"
+  },
+  {
+   "wire": "02e6e6a921053477229a3ae633530837f1",
+   "plain": "462020205f556c6566746d6f7573650a"
+  },
+  {
+   "wire": "02dad56e0a658f452a9e9019ed",
+   "plain": "222a2573776f72640a38290a"
+  }
+ ],
+ "server_frames": [
+  {
+   "wire": "04f28f207925871560d62453848ae90a7c10c41036c46c615c98a7d67bb4d268a312b1f10736be588495d5cd39c9c94d8451621140d5a3d158245ed1839b771199947f3e260c23b01de97e49571de14ae3694b53a43f22a9a0abd98c92cde52950a4c4aa4c755c4bb9a67595c1f537f5b8e589fb2768f45f8f262dda74e8d21bf7193064c4842933e62c58b262cd862d3b4c2cf60824078ed8389c386b3b4ff37db8fc9d84de902738ca",
+   "plain_len": 200,
+   "plain_bzip2_crc": 658273547
+  },
+  {
+   "wire": "043a7bc9c86168585755cab023f9fec59bbcd5b91c7574d38be273f3cb527353f34a14b4ca93800a0cf50af2d2151593f5f5959d7d3c5dfd42823d5d5c9767a6296814e42456a6160155a616152bd4d4289464e6a6e69796682a5483a515d38bf4f2d3d290b9151081e2d492e292a2ccbc740590988e729946665e8906d4bc0a6d033d23534d2d234d7d234d6bb8d64a2c5a2bd1b456a26aad5d0e7591ad819e812990cf05000d874f78",
+   "plain_len": 244,
+   "plain_bzip2_crc": 928529760
+  },
+  {
+   "wire": "063811b296ad20a7271501649c818f917d1affdff890180059311800008210066a259c800600060606060001000180018000b000e6a049229b51a6800001a0d34d18d218c864341a0d1a00d000d0c0a8a94f280d00034006803d40e14052acaa0a55319867a73d7954aa17c590548541507d0ce2acb4b48970092124ac276e2cec6fdbd078a615dce37951ca0a43c53e4d79bb94c7cb46ad5e9c1ee7e99999bc7d181899991b4201fab9dd2858110886209349b14530441939303de0ce335559244d62ca57425994a59702a44898aa0614492d0956120c149261491550248b48908feff17724538509048bd195e0",
+   "plain_len": 8305,
+   "plain_bzip2_crc": 1220352350
+  },
+  {
+   "wire": "027815f05d042b",
+   "plain_len": 6,
+   "plain_bzip2_crc": 2150349292
+  },
+  {
+   "wire": "02741b759c414d",
+   "plain_len": 6,
+   "plain_bzip2_crc": 1379039280
+  },
+  {
+   "wire": "0220483c6d7e69",
+   "plain_len": 6,
+   "plain_bzip2_crc": 551102435
+  },
+  {
+   "wire": "02807ecf9fc2",
+   "plain_len": 5,
+   "plain_bzip2_crc": 2720725606
+  }
+ ]
+}

@@ -52,6 +52,55 @@ logger = logging.getLogger(__name__)
 NOT_HANDLED = object()
 
 
+
+def _c_floor(x: float) -> float:
+    """C std::floor on a double: inf and NaN pass through unchanged."""
+    return float(math.floor(x)) if math.isfinite(x) else x
+
+
+def _is_odd_integer(y: float) -> bool:
+    return math.isfinite(y) and y == math.floor(y) and y % 2.0 == 1.0
+
+
+def _c_pow(a: float, b: float) -> float:
+    """std::pow(a, b) with the machine's single fixup, NaN -> 0.0
+    (src/TScriptMachine.cpp:3093-3096). Python's `**` returns a complex for
+    a negative base with a fractional exponent and raises for overflow and
+    0 ** negative; C returns NaN / +-inf, so follow C (ISO 60559 pow)."""
+    if b == 0.0 or a == 1.0:
+        return 1.0  # also for NaN operands, as in C
+    if math.isnan(a) or math.isnan(b):
+        return 0.0
+    if a == 0.0 and b < 0.0:
+        neg = math.copysign(1.0, a) < 0 and _is_odd_integer(b)
+        return -math.inf if neg else math.inf
+    try:
+        r = math.pow(a, b)
+    except OverflowError:
+        return -math.inf if (a < 0 and _is_odd_integer(b)) else math.inf
+    except ValueError:  # negative base, non-integer exponent: C gives NaN
+        return 0.0
+    return 0.0 if r != r else r
+
+
+def _c_log(x: float, base: float, is10: bool) -> float:
+    """std::log10(x) or std::log(x)/std::log(base) on doubles, with C's
+    results for x <= 0 (-inf / NaN) and a base-1 zero divisor."""
+    def ln(v: float) -> float:
+        if math.isnan(v) or v < 0.0:
+            return math.nan
+        return -math.inf if v == 0.0 else math.log(v)
+    if is10:
+        if math.isnan(x) or x < 0.0:
+            return math.nan
+        return -math.inf if x == 0.0 else math.log10(x)
+    num, den = ln(x), ln(base)
+    if den == 0.0:
+        if num == 0.0 or math.isnan(num):
+            return math.nan
+        return math.copysign(math.inf, num)
+    return num / den
+
 class GS2VarString(str):
     """A string VALUE read out of a variable, property or array element and
     used as a method-call receiver (`temp.s.savestring(...)`). Distinct from
@@ -1221,14 +1270,15 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
         # src/TScriptMachine.cpp:3091 (and the same expression in the fused
         # immediate helper, :2195). -7 % 3 is 2 on the real client, not -1.
         a, b = self._pop2num(frame)
-        frame.stack.append(a - b * math.floor(a / b) if b != 0 else 0.0)
+        # std::floor passes inf/NaN through (math.floor raises on both).
+        frame.stack.append(a - b * _c_floor(a / b) if b != 0 else 0.0)
 
     def _op_pow(self, frame, instr):
+        # std::pow, then NaN -> 0.0 and nothing else
+        # (src/TScriptMachine.cpp:3093-3096). Overflow and pow(0, -n) stay
+        # +/-inf; fmt_num prints them "inf"/"-inf" (adddouble "%.9f").
         a, b = self._pop2num(frame)
-        try:
-            frame.stack.append(float(a ** b))
-        except (ValueError, OverflowError, ZeroDivisionError):
-            frame.stack.append(0.0)
+        frame.stack.append(_c_pow(a, b))
 
     # 66/67: non-short-circuiting logical AND/OR (TScriptMachine.cpp:3127-3151); see opcodes.py.
 
@@ -1377,11 +1427,11 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
 
     def _op_sin(self, frame, instr):
         v = gs2_to_num(self.deref(frame.stack.pop(), frame)) if frame.stack else 0.0
-        frame.stack.append(math.sin(v))
+        frame.stack.append(math.sin(v) if math.isfinite(v) else math.nan)
 
     def _op_cos(self, frame, instr):
         v = gs2_to_num(self.deref(frame.stack.pop(), frame)) if frame.stack else 0.0
-        frame.stack.append(math.cos(v))
+        frame.stack.append(math.cos(v) if math.isfinite(v) else math.nan)
 
     def _op_arctan(self, frame, instr):
         v = gs2_to_num(self.deref(frame.stack.pop(), frame)) if frame.stack else 0.0
@@ -1389,17 +1439,23 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
 
     def _op_exp(self, frame, instr):
         v = gs2_to_num(self.deref(frame.stack.pop(), frame)) if frame.stack else 0.0
+        # std::exp, no clamp (src/TScriptMachine.cpp:3263-3267): overflow is inf.
         try:
             frame.stack.append(math.exp(v))
         except OverflowError:
-            frame.stack.append(0.0)
+            frame.stack.append(math.inf)
 
     def _op_log(self, frame, instr):
-        # log(base, x)
+        # log(base, x) -- src/TScriptMachine.cpp:3268-3285: base 10 is
+        # log10(x); base > 0 is log(x)/log(base); any other base is 0.0.
+        # Neither branch maps NaN or +/-inf away (log(0) is -inf, log(-1)
+        # NaN, base 1 divides by zero in C doubles).
         base, x = self._pop2num(frame)
-        try:
-            frame.stack.append(math.log(x, base) if x > 0 and base > 0 and base != 1 else 0.0)
-        except (ValueError, ZeroDivisionError):
+        if base == 10.0:
+            frame.stack.append(_c_log(x, 10.0, True))
+        elif base > 0.0:
+            frame.stack.append(_c_log(x, base, False))
+        else:
             frame.stack.append(0.0)
 
     # min/max go through compare() too and keep the winning operand's TYPE

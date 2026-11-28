@@ -1313,3 +1313,86 @@ def test_in_range_modes_and_the_out_of_table_default():
     # out of table
     assert _value_in_range(5.0, 0.0, 10.0, 4) is False
     assert _value_in_range(5.0, 0.0, 10.0, -1) is False
+
+
+# ------------------------------------------- pow / floating-point edge parity
+#
+# Reference: Preagonal/FourPlay/quattroplay/src/TScriptMachine.cpp. OP_POW is
+# `result = std::pow(left, right); if (result != result) result = 0.0;`
+# (:3093-3096): NaN becomes 0.0, inf is kept. OP_EXP (:3263-3267) and OP_SIN /
+# OP_COS (:3248-3257) call the C functions with no clamp. OP_LOG (:3268-3285)
+# is log10 for base 10, log(x)/log(base) for base > 0, else 0.0.
+# TString::adddouble (src/TString.cpp:1139-1174) prints inf as "%.9f" -> "inf".
+
+
+def _run1(op, *vals):
+    vm = GS2VM(GS2Container())
+    frame = _Frame(0, [])
+    frame.stack.extend(vals)
+    getattr(vm, op)(frame, None)
+    return frame.stack.pop()
+
+
+def test_pow_follows_std_pow_with_nan_mapped_to_zero():
+    import math
+    inf = math.inf
+    cases = [
+        (-8.0, 1.0 / 3.0, 0.0),      # negative base, fractional exponent: NaN -> 0
+        (-2.0, 0.5, 0.0),
+        (0.0, -1.0, inf),            # pow(+0, -1) = +inf
+        (-0.0, -1.0, -inf),          # pow(-0, odd negative) = -inf
+        (-0.0, -2.0, inf),
+        (10.0, 400.0, inf),          # overflow stays inf
+        (-10.0, 401.0, -inf),        # odd exponent keeps the sign
+        (-10.0, 400.0, inf),
+        (10.0, -400.0, 0.0),         # underflow
+        (-2.0, 3.0, -8.0),
+        (2.0, -1.0, 0.5),
+        (0.0, 0.0, 1.0),
+        (math.nan, 0.0, 1.0),        # pow(NaN, 0) = 1
+        (1.0, math.nan, 1.0),        # pow(1, NaN) = 1
+        (math.nan, 2.0, 0.0),        # NaN -> 0
+        (2.0, math.nan, 0.0),
+        (inf, 2.0, inf),
+        (-inf, 3.0, -inf),
+        (-inf, 0.5, inf),
+    ]
+    for a, b, expected in cases:
+        got = _run1("_op_pow", a, b)
+        assert got == expected and isinstance(got, float), (a, b, got)
+    assert math.copysign(1.0, _run1("_op_pow", -0.0, 3.0)) == -1.0
+
+
+def test_pow_infinity_prints_as_inf():
+    # fmt_num mirrors snprintf("%.9f") for inf; no '.', so nothing is trimmed.
+    from reborn_protocol.gs2.values import fmt_num
+    assert fmt_num(_run1("_op_pow", 0.0, -1.0)) == "inf"
+    assert fmt_num(_run1("_op_pow", -10.0, 401.0)) == "-inf"
+
+
+def test_mod_with_inf_does_not_raise():
+    # std::floor(inf) is inf, so `left - right * floor(left / right)` is
+    # -inf / NaN rather than a Python OverflowError/ValueError (:3091).
+    import math
+    assert math.isnan(_run1("_op_mod", math.inf, 3.0))
+    assert _run1("_op_mod", 5.0, 0.0) == 0.0
+
+
+def test_exp_overflow_is_inf_and_trig_of_inf_is_nan():
+    import math
+    assert _run1("_op_exp", 1000.0) == math.inf
+    assert math.isnan(_run1("_op_sin", math.inf))
+    assert math.isnan(_run1("_op_cos", -math.inf))
+
+
+def test_log_follows_the_official_branches():
+    import math
+    assert _run1("_op_log", 10.0, 1000.0) == pytest.approx(3.0)
+    assert _run1("_op_log", 2.0, 8.0) == pytest.approx(3.0)
+    assert _run1("_op_log", 0.0, 8.0) == 0.0        # base <= 0
+    assert _run1("_op_log", -3.0, 8.0) == 0.0
+    assert _run1("_op_log", 2.0, 0.0) == -math.inf  # log(0)/log(2)
+    assert math.isnan(_run1("_op_log", 2.0, -1.0))
+    assert _run1("_op_log", 1.0, 5.0) == math.inf   # log(5)/log(1) = x/0
+    assert math.isnan(_run1("_op_log", 1.0, 1.0))   # 0/0
+    assert _run1("_op_log", 10.0, 0.0) == -math.inf
