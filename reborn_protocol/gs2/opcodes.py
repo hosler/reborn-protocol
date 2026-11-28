@@ -10,11 +10,19 @@ left unnamed in the C++ source. We still assign them a symbolic name here
 (OP_<n>) purely so the disassembler has something to print. Do not treat an
 unnamed op's presence in this table as evidence of understood semantics.
 
-Known-incomplete: the official interpreter also dispatches opcodes 200-242
-(FourPlay's include/gs2/GS2OpCodes.h:212-255, handlers at src/
-TScriptMachine.cpp:2733-3005). If a script ever decodes with an opcode in
-that range, the disassembly AND any VM run of it are wrong, not merely
-incomplete.
+Opcodes 200-242 are the official interpreter's LOAD-TIME FUSIONS, not wire
+opcodes. After the stream is decoded, TScript::onScriptUpdated()
+(FourPlay src/TScript.cpp:311-317) runs optimizeByteCode() (:335-521), which
+rewrites adjacent op pairs/triples into single fused ops (228-242 are
+assigned there, e.g. :380 OP_ARRAY -> 240, :468 -> 228; 200-227 are the
+arithmetic/compare-with-immediate forms, numbered from the NEXT op's
+opcode plus a fixed offset -- `opCode2 = scriptComNext->byte` at :353,
+`opCode2 + offset` at :362/:367/:374), and TScriptMachine dispatches them (src/
+TScriptMachine.cpp:2733-3005; names in include/gs2/GS2OpCodes.h:212-255).
+The compiler's table ends at OP_PARAMS = 190 (gs2parser opcodes.h:147), so
+they do not occur in transmitted bytecode. Note the loader itself does not reject such a byte if one arrives
+(the decoder's default case, TScript.cpp:272-287, stores any value), so a hostile stream could execute
+a fused op; we decode it as an unnamed OP_<n> and do not model it.
 """
 from __future__ import annotations
 

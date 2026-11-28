@@ -50,9 +50,11 @@ def test_array_index_is_epsilon_floor_not_truncation():
     assert array_index(-0.5) == -1
     assert array_index(-1.0) == -1
     assert array_index(-1.5) == -2
-    # NaN/inf can't reach cvttsd2si meaningfully; never raise
-    assert array_index(float("nan")) == 0
-    assert array_index(float("inf")) == 0
+    # NaN/inf go through cvttsd2si as INT_MIN (-inf wraps to INT_MAX after
+    # the fixup); never raise. TScriptMachine.cpp:60-67.
+    assert array_index(float("nan")) == -0x80000000
+    assert array_index(float("inf")) == -0x80000000
+    assert array_index(float("-inf")) == 0x7FFFFFFF
 
 
 def test_array_size_clamps_to_the_official_ceiling():
@@ -124,11 +126,16 @@ def test_op_array_multidim_pops_exactly_two_indices():
 
 def test_op_array_multidim_assign_index_order_and_epsilon():
     vm, frame = _vm_frame()
-    grid = [[0.0, 0.0], [0.0, 0.0]]
+    grid = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
     # stack [obj, i, j, value] (setArrayCell2 skips the value, then i, j)
     frame.stack.extend([grid, 0.0, 1.99999999999, "v"])
     vm._op_array_multidim_assign(frame, None)
-    assert grid == [[0.0, 0.0, "v"], [0.0, 0.0]]
+    assert grid == [[0.0, 0.0, "v"], [0.0, 0.0, 0.0]]
+    # out of range writes nothing; the reference never grows the row
+    # (cell setters bounds-check, see test_gs2_nonfinite_int.py)
+    frame.stack.extend([grid, 0.0, 3.0, "w"])
+    vm._op_array_multidim_assign(frame, None)
+    assert grid == [[0.0, 0.0, "v"], [0.0, 0.0, 0.0]]
 
 
 # --- allocation ------------------------------------------------------------

@@ -100,11 +100,13 @@ def array_index(value: Any) -> int:
     2.99999999996 reads cell 3 on the real client, cell 2 under ``int()``.
     The entry reaching those methods was converted with switchTypeFloat
     first, hence gs2_to_num (a string index goes through strtofloat).
+
+    The result is the reference's int32: NaN, +inf and anything past
+    2**31 give INT_MIN, -inf gives INT_MAX (floor_script_index). Every
+    caller bounds-checks it, so such an index reads nothing, writes
+    nothing, and sizes an allocation to 0 or the 10000 cap.
     """
-    try:
-        return math.floor(gs2_to_num(value) + ARRAY_INDEX_EPSILON)
-    except (ValueError, OverflowError):  # NaN / inf
-        return 0
+    return floor_script_index(value)
 
 
 def array_size(value: Any) -> int:
@@ -125,6 +127,22 @@ def to_int32(value: Any) -> int:
     if not -0x80000000 <= n < 0x80000000:
         return -0x80000000
     return n
+
+
+def floor_script_index(value: Any) -> int:
+    """The reference's floorScriptIndex() with its int32 result
+    (src/TScriptMachine.cpp:60-67): adjusted = v + 0.0001, a plain
+    static_cast<int>(adjusted) (INT_MIN on NaN/inf/out-of-range, as
+    cvttsd2si), then -1 when adjusted < 0 and the cast was inexact. The
+    decrement wraps in int32 (INT_MIN - 1 -> INT_MAX), which is what the
+    compiled code does for -inf / below -2**31. Used by OP_FOREACH
+    (:3550-3562) and every integer format conversion
+    (src/TScriptMachine_FormatParameters.cpp:7-14)."""
+    adjusted = gs2_to_num(value) + SCRIPT_EPSILON
+    result = to_int32(adjusted)
+    if adjusted < 0.0 and adjusted != float(result):
+        result = wrap_int32(result - 1)
+    return result
 
 
 def wrap_int32(n: int) -> int:

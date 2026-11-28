@@ -499,6 +499,26 @@ class PacketBuffer:
 # Gen5Codec - Client-side encryption codec
 # =============================================================================
 
+def _gen5_cipher_frame(cipher: RebornEncryption, compression_type: int,
+                      body: bytes) -> bytes:
+    """Encrypt or decrypt one GEN_5 frame body on its persistent cipher.
+
+    Sets the per-type group limit, then runs the cipher with
+    allow_partial_iteration forced True for UNCOMPRESSED frames and restored
+    afterwards. The reference puts this override in the callers, not in the
+    cipher: receive in GServer-v2 server/include/network/IPacketHandler.h:292
+    (SetAndRestore), send in gs2lib 9bc1a0fc src/CFileQueue.cpp:292-294/:307.
+    """
+    saved = cipher.allow_partial_iteration
+    if compression_type == CompressionType.UNCOMPRESSED:
+        cipher.allow_partial_iteration = True
+    try:
+        cipher.limit_from_type(compression_type)
+        return cipher.encrypt(body)
+    finally:
+        cipher.allow_partial_iteration = saved
+
+
 class Gen5Codec:
     """
     ENCRYPT_GEN_5 codec for client-side use.
@@ -509,6 +529,15 @@ class Gen5Codec:
     `compression` names the outbound compression policy. It defaults to the
     game-server one. pyReborn's list-server session passes
     LIST_SERVER_COMPRESSION, which never emits bz2.
+
+    Partial-tail rule: each direction's cipher has its own
+    `allow_partial_iteration` (default True). A client emulating a GEN_5
+    client of versions 4.0211..5.12 sets
+    `codec.out_codec.allow_partial_iteration = False`, so compressed bodies
+    leave a 1-3 byte tail clear; uncompressed frames always round up. The
+    reference server expects exactly this from those versions
+    (PlayerClient.cpp:348-350). `in_codec` stays True: the reference server
+    sends with the flag True.
     """
 
     def __init__(self, encryption_key: int = 0,
@@ -543,8 +572,7 @@ class Gen5Codec:
 
         # Encrypt (in place on the persistent codec, which owns the LCG
         # iterator across calls)
-        self.out_codec.limit_from_type(compression_type)
-        encrypted = self.out_codec.encrypt(compressed)
+        encrypted = _gen5_cipher_frame(self.out_codec, compression_type, compressed)
 
         # Build packet with compression type byte
         packet = bytes([compression_type]) + encrypted
@@ -581,8 +609,7 @@ class Gen5Codec:
             return None
 
         # Decrypt (in place on the persistent codec)
-        self.in_codec.limit_from_type(compression_type)
-        decrypted = self.in_codec.decrypt(encrypted_data)
+        decrypted = _gen5_cipher_frame(self.in_codec, compression_type, encrypted_data)
 
         # Decompress
         try:
@@ -605,6 +632,14 @@ class ServerCodec:
     - Server-side packet building
 
     Used by pygserver.
+
+    Partial-tail rule: a server talking to a GEN_5 client of versions
+    4.0211..5.12 sets `codec.in_codec.allow_partial_iteration = False` once
+    the version is known, as GServer-v2 server/src/player/PlayerClient.cpp:
+    348-350 does on its receive cipher. It applies to ZLIB/BZ2 bodies only;
+    UNCOMPRESSED frames always round up (IPacketHandler.h:292). `out_codec`
+    keeps the default True: the reference's send cipher (gs2lib
+    CFileQueue::m_outputCodec) is never switched.
     """
 
     def __init__(self, encryption_key: int = 0):
@@ -645,8 +680,7 @@ class ServerCodec:
 
         # Encrypt (in place on the persistent codec, which owns the LCG
         # iterator across calls)
-        self.out_codec.limit_from_type(compression_type)
-        encrypted = self.out_codec.encrypt(compressed)
+        encrypted = _gen5_cipher_frame(self.out_codec, compression_type, compressed)
 
         # Build packet
         packet = bytes([compression_type]) + encrypted
@@ -686,8 +720,7 @@ class ServerCodec:
         encrypted_data = data[1:]
 
         # Decrypt (in place on the persistent codec)
-        self.in_codec.limit_from_type(compression_type)
-        decrypted = self.in_codec.decrypt(encrypted_data)
+        decrypted = _gen5_cipher_frame(self.in_codec, compression_type, encrypted_data)
 
         # Decompress
         try:

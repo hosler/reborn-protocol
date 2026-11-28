@@ -42,7 +42,7 @@ from .values import (  # noqa: F401 -- the coercion policy lives in values.py;
     # gs2.vm names.
     ARRAY_INDEX_EPSILON, ARRAY_START, GS2_NULL, ElemRef, GS2Object, LValue,
     MAX_ARRAY_SIZE, SCRIPT_EPSILON, VarRef, _f32, array_index, array_size,
-    casefold, copy_value, fmt_num, gs2_compare, gs2_eq, gs2_to_num,
+    casefold, floor_script_index, copy_value, fmt_num, gs2_compare, gs2_eq, gs2_to_num,
     gs2_truthy, strtofloat, to_bool, to_int32, to_num, to_str, wrap_int32,
 )
 
@@ -360,18 +360,30 @@ def printf_format(fmt: str, args: List[Any]) -> str:
         out.append(fmt[pos:m.start(0)])
         pos = m.end(0)
         width, prec, spec = m.group(1), m.group(2), m.group(3)
+        # The reference clamps width and precision to 120 while parsing
+        # (TString.cpp:449-454 and :470-476); without it "%999999999d"
+        # would build a ~1 GB string.
+        if width.lstrip("-"):
+            width = ("-" if width.startswith("-") else "") + str(min(int(width.lstrip("-")), 120))
+        if prec is not None:
+            prec = str(min(int(prec), 120))
         if spec == "%":
             out.append("%")
             continue
         v = next_arg()
         try:
-            if spec in "diu":
-                py = f"%{width}d" % int(gs2_to_num(v))
-            elif spec in "oxX":
-                py = f"%{width}{spec}" % int(gs2_to_num(v))
+            # Integer conversions read the float through floorScriptIndex
+            # (floor(v + 0.0001), int32; non-finite -> INT_MIN), signed for
+            # %d/%i/%c and reinterpreted unsigned for %u/%x/%X
+            # (src/TScriptMachine_FormatParameters.cpp:7-32, dispatch at
+            # src/TString.cpp:491-564).
+            if spec in "di":
+                py = f"%{width}d" % floor_script_index(v)
+            elif spec in "uxXo":
+                py = f"%{width}{'d' if spec == 'u' else spec}" % (floor_script_index(v) & 0xFFFFFFFF)
             elif spec == "c":
-                n = gs2_to_num(v)
-                py = chr(int(n)) if isinstance(v, (int, float)) or _looks_numeric(v) else to_str(v)[:1]
+                # static_cast<char>(int32): the low byte (TString.cpp:558-564)
+                py = chr(floor_script_index(v) & 0xFF) if isinstance(v, (int, float)) or _looks_numeric(v) else to_str(v)[:1]
                 if width:
                     py = f"%{width}s" % py
             elif spec in "feEgG":
@@ -1136,20 +1148,47 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
         size = array_size(self.deref(frame.stack.pop(), frame)) if frame.stack else 0
         arr = self.deref(frame.stack[-1], frame) if frame.stack else None
         if isinstance(arr, list):
-            for i, v in enumerate(arr):
-                if isinstance(v, list):
-                    self._op_array_new_multidim_inner(v, size)
-                else:
-                    arr[i] = [0.0] * size
+            # expandArray gives EVERY leaf `size` cells (TScriptMachine.cpp:
+            # 1637-1661, recursion in unsorted.cpp:211-241) with no total cap,
+            # so new[10000][10000][10000] would ask for 10**12 cells. Ours
+            # caps the cells one expansion adds at MAX_ARRAY_INDEX by
+            # shrinking the per-leaf size: a deliberate divergence, the
+            # reference would exhaust memory there.
+            leaves = self._multidim_leaf_count(arr)
+            if leaves and leaves * size > MAX_ARRAY_INDEX:
+                size = MAX_ARRAY_INDEX // leaves
+            self._op_array_new_multidim_inner(arr, size)
         return None
 
     @staticmethod
+    def _multidim_leaf_count(arr: list) -> int:
+        # visited set: a script can make a list hold itself (a.add(a))
+        stack, seen, count = [arr], {id(arr)}, 0
+        while stack:
+            for v in stack.pop():
+                if isinstance(v, list):
+                    if id(v) not in seen:
+                        seen.add(id(v))
+                        stack.append(v)
+                else:
+                    count += 1
+        return count
+
+    @staticmethod
     def _op_array_new_multidim_inner(arr: list, size: int) -> None:
-        for i, v in enumerate(arr):
-            if isinstance(v, list):
-                GS2VM._op_array_new_multidim_inner(v, size)
-            else:
-                arr[i] = [0.0] * size
+        # iterative with a visited set, like _multidim_leaf_count; fresh
+        # leaf rows are not revisited because they are created after the
+        # parent list was walked
+        stack, seen = [arr], {id(arr)}
+        while stack:
+            node = stack.pop()
+            for i, v in enumerate(node):
+                if isinstance(v, list):
+                    if id(v) not in seen:
+                        seen.add(id(v))
+                        stack.append(v)
+                else:
+                    node[i] = [0.0] * size
 
     def _op_setarray(self, frame, instr):
         size = array_size(self.deref(frame.stack.pop(), frame)) if frame.stack else 0
@@ -1410,7 +1449,8 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
     def _op_int(self, frame, instr):
         # int() is floorScriptIndex(), i.e. floor(v + 0.0001) -- NOT
         # truncation (src/TScriptMachine.cpp:3221-3225 with the helper at :60-67).
-        # int(-2.5) is -3 on the real client, and int(2.99999) is 3.
+        # int(-2.5) is -3 on the real client, and int(2.99999) is 3. The
+        # result is int32: int(NaN/inf/3e9) is INT_MIN, int(-inf) INT_MAX.
         v = self.deref(frame.stack.pop(), frame) if frame.stack else 0.0
         frame.stack.append(float(array_index(v)))
 
@@ -1492,6 +1532,9 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
     # vecx/vecy index TInput::movevec[dir*2 (+1)] after floorScriptIndex, and
     # return 0 for dir > 3 -- there is NO wrap-around (src/TScriptMachine.cpp:
     # 3313-3326), so vecx(5) is 0, not vecx(1).
+
+    # A negative dir (including INT_MIN from NaN/inf) makes the reference
+    # read movevec[] out of bounds -- undefined, so we keep 0 there.
 
     def _op_vecx(self, frame, instr):
         d = array_index(self.deref(frame.stack.pop(), frame)) if frame.stack else 0
@@ -1670,11 +1713,13 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
         j = array_index(self.deref(frame.stack.pop(), frame)) if frame.stack else 0
         i = array_index(self.deref(frame.stack.pop(), frame)) if frame.stack else 0
         arr = self.deref(frame.stack.pop(), frame) if frame.stack else None
+        # An out-of-range write is a no-op: the reference never grows the
+        # array here (the cell setters bounds-check and return, e.g. the
+        # variable class's setArrayCellFloat, its .cpp :3352-3356). Growing
+        # would also let `a[0, -1e10] = 1` (j = INT_MAX) ask for 2**31 cells.
         if isinstance(arr, list) and 0 <= i < len(arr) and isinstance(arr[i], list):
             row = arr[i]
-            if j >= len(row):
-                row.extend([0.0] * (j + 1 - len(row)))
-            if j >= 0:
+            if 0 <= j < len(row):
                 row[j] = value
 
     def _op_obj_subarray(self, frame, instr):
@@ -1809,7 +1854,8 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
         idx_entry = frame.stack.pop()
         obj_entry = frame.stack.pop()
         var_entry = frame.stack.pop()
-        idx = int(gs2_to_num(self.deref(idx_entry, frame)))
+        # floorScriptIndex(indexEntry->doubleVal), src/TScriptMachine.cpp:3561
+        idx = floor_script_index(self.deref(idx_entry, frame))
         obj = self.deref(obj_entry, frame) if isinstance(obj_entry, (VarRef, LValue)) else obj_entry
 
         if isinstance(obj, GS2Object):
@@ -1819,7 +1865,7 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
         else:
             items = []
 
-        if idx >= len(items):
+        if idx < 0 or idx >= len(items):  # TScriptMachine.cpp:3562 requires 0 <= idx < size
             # loop done: leave the var entry for the trailing OP_INDEX_DEC
             frame.stack.append(var_entry)
             return int(instr.operand.value)
@@ -2050,7 +2096,9 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
             # are CSV-row strings (or nested lists); sort by field
             # <fieldindex>, numerically for "float". Seen live in
             # -Mobile/Serverlist sortServers().
-            idx = int(gs2_to_num(args[0])) if len(args) > 0 else 0
+            # no reference body for sortbyvalue (table entry only,
+            # the variable-properties table, FourPlay src, line 575); non-finite must not raise.
+            idx = to_int32(args[0]) if len(args) > 0 else 0
             as_float = to_str(args[1] if len(args) > 1 else "") == "float"
             ascending = gs2_truthy(args[2]) if len(args) > 2 else True
 

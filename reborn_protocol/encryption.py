@@ -59,6 +59,15 @@ class RebornEncryption:
         self.iterator = self.INITIAL_ITERATOR
         self.limit = -1  # -1 = encrypt all bytes
         self.multiplier = self.MULTIPLIER
+        # True: a 1-3 byte tail is a group of its own (ceil(L/4) groups).
+        # False: the tail stays clear and does not advance the iterator
+        # (floor(L/4) groups). Mirrors CEncryption::allowPartialIteration,
+        # gs2lib 9bc1a0fc include/CEncryption.h:103-107 and
+        # src/CEncryption.cpp:76-78 / :138-140. reset() leaves it alone, as
+        # CEncryption::reset (:36-41) does. The cipher is type-blind: the
+        # "uncompressed frames always allow partial" override lives in the
+        # codec call sites, as in the reference callers.
+        self.allow_partial_iteration = True
 
     def reset(self, key: int) -> None:
         """
@@ -93,10 +102,13 @@ class RebornEncryption:
         After every 4 bytes, the cipher advances the LCG state:
             iterator = (iterator * multiplier + key) mod 2^32
 
-        The number of bytes encrypted depends on the limit setting:
-        - limit < 0: encrypt all bytes
-        - limit == 0: encrypt nothing (return data unchanged)
-        - limit > 0: encrypt up to limit * 4 bytes
+        The number of 4-byte groups depends on the limit setting:
+        - limit < 0: every group
+        - limit == 0: nothing (return data unchanged)
+        - limit > 0: at most limit groups
+
+        With allow_partial_iteration False a trailing 1-3 byte group is
+        left clear and does not advance the state.
 
         Args:
             data: Data to encrypt
@@ -105,29 +117,29 @@ class RebornEncryption:
             Encrypted data
         """
         result = bytearray(data)
+        length = len(data)
 
-        if self.limit < 0:
-            bytes_to_encrypt = len(data)
-        elif self.limit == 0:
+        if self.limit == 0:
             return bytes(result)
+
+        # Group count, src/CEncryption.cpp:76-78 (decrypt) / :138-140 (encrypt).
+        if self.allow_partial_iteration:
+            groups = (length + 3) // 4
         else:
-            bytes_to_encrypt = min(len(data), self.limit * 4)
+            groups = length // 4
+        if self.limit > 0:
+            groups = min(groups, self.limit)
 
-        # Pack the iterator once per 4-byte group instead of once per byte
-        # (struct.pack was being called on every iteration even though the
-        # value it produces only changes every 4th byte).
-        iterator_bytes = b""
-        for i in range(bytes_to_encrypt):
-            if i % 4 == 0:
-                # Advance LCG state (the self.limit == 0 case already
-                # returned above, so this branch is never dead here)
-                self.iterator = (self.iterator * self.multiplier + self.key) & 0xFFFFFFFF
-                if self.limit > 0:
-                    self.limit -= 1
-                iterator_bytes = struct.pack('<I', self.iterator)
-
-            # XOR with iterator byte
-            result[i] ^= iterator_bytes[i % 4]
+        for group in range(groups):
+            # Advance LCG state once per group; a skipped partial tail never
+            # reaches this line, so it does not advance the state.
+            self.iterator = (self.iterator * self.multiplier + self.key) & 0xFFFFFFFF
+            if self.limit > 0:
+                self.limit -= 1
+            iterator_bytes = struct.pack('<I', self.iterator)
+            start = group * 4
+            for j in range(min(4, length - start)):
+                result[start + j] ^= iterator_bytes[j]
 
         return bytes(result)
 
