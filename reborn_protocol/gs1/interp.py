@@ -99,6 +99,15 @@ def _tokenize(text, delimiters=""):
 
 
 class Interpreter:
+    # GServer-v2 GS1Visitor.cpp visitIdentifierValue (~1612-1637, dbc4f5cb):
+    # when `strictMode` is set or `alwaysScopeVariables` is false (defaults:
+    # false / true, ScriptEngineGS1.h:167-168) an expression-context
+    # `client.` / `cliento.` / `clientr.` / `clientro.` reference maps to LOCAL
+    # storage and the prefix is NOT stripped, so the key stays "client.x" and
+    # never reaches player storage. Off by default, as in the reference.
+    client_names_are_local = False
+    _CLIENT_PREFIXES = ("client", "cliento", "clientr", "clientro")
+
     def __init__(self, ctx: Context, resumable: bool = False):
         self.ctx = ctx
         self._depth = 0
@@ -1110,8 +1119,15 @@ and list methods follow GS2's semantics. A mutating list method on a
             return NAMESPACES[first], ".".join(names[1:]), indices, names
         return None, ".".join(names), indices, names
 
+    def _client_to_local(self, scope, key, names):
+        if (self.client_names_are_local and len(names) > 1
+                and names[0] in self._CLIENT_PREFIXES):
+            return "local", ".".join(names)
+        return scope, key
+
     def get_ref(self, ref):
         scope, key, indices, names = self._resolve(ref)
+        scope, key = self._client_to_local(scope, key, names)
         index = indices[0] if indices else None
         if scope is not None:
             v = self.ctx.vars.get(scope, key, index)
@@ -1127,7 +1143,12 @@ and list methods follow GS2's semantics. A mutating list method on a
         # otherwise never fire).
         if key and key == self.ctx.active_event:
             return True
-        # bare: built-in attribute first, then player flag/var
+        # bare: property first, then the variable store. GServer-v2
+        # getGameVariableFromStorage (GS1Visitor.cpp:497-541, dbc4f5cb) searches
+        # server store -> property on the current source -> property on the
+        # original source -> property on the event initiator -> built-in
+        # variable store; the built-in store used to be searched FIRST. The
+        # host's get_builtin is the property step, vars the variable store.
         v = self.ctx.host.get_builtin(key, indices, self.ctx)
         if v is not UNSET:
             return v
@@ -1136,6 +1157,7 @@ and list methods follow GS2's semantics. A mutating list method on a
 
     def set_ref(self, ref, value):
         scope, key, indices, names = self._resolve(ref)
+        scope, key = self._client_to_local(scope, key, names)
         index = indices[0] if indices else None
         if scope is not None:
             if scope == "this" and key == "save" and index is not None:

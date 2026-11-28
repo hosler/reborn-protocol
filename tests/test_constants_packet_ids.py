@@ -21,7 +21,7 @@ PLO_ROWS = [
     (124, "RC_UNKNOWN124", "Player.cpp output table"),
     (132, "WEAPONBYTECODE", "Weapon.cpp:214"),
     (133, "CLASSBYTECODE", "ScriptClass.cpp:77"),
-    (140, "WEAPONBYTECODE2", "Weapon.cpp:213"),
+    (140, "HEADEREDBYTECODE", "Weapon.cpp:213"),
     (168, "ONLINEMODE", "Player.cpp:763"),
     (181, "PLAYERNOUDP", "Player.cpp output table"),
     (190, "SERVERLISTCONNECTED", "PlayerClient.cpp:489, ServerList.cpp:368"),
@@ -46,3 +46,14 @@ def test_serverlist_connected_is_190_not_196():
 def test_pli_names(pid, name):
     assert PLI[name] == pid
     assert PLI(pid).name == name
+
+
+def test_old_names_are_aliases_of_the_reference_names():
+    """IEnums.h PLI_UPDATEWEAPON/PLO_GANIBYTECODE/PLO_HEADEREDBYTECODE and
+    PlayerProps.h GRALATS2 (83), NPC.h Z2 (77); the old names stay importable."""
+    from reborn_protocol.constants import PLI, PLO, PLPROP, NPCPROP
+    assert PLI.UPDATESCRIPT is PLI.UPDATEWEAPON and PLI.UPDATEWEAPON == 158
+    assert PLO.GANISCRIPT is PLO.GANIBYTECODE and PLO.GANIBYTECODE == 134
+    assert PLO.WEAPONBYTECODE2 is PLO.HEADEREDBYTECODE
+    assert PLPROP.GRALATS2 == 83 and PLPROP.RUPEESCOUNT is PLPROP.GRALATS
+    assert NPCPROP.Z2 == 77 and NPCPROP.CURLEVEL is NPCPROP.LEVEL

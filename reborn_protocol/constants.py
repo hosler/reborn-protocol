@@ -147,7 +147,7 @@ class PLI(IntEnum):
     RC_LARGEFILEEND = 156      # End large file transfer
 
     UPDATEGANI = 157           # Update gani
-    UPDATESCRIPT = 158         # Request script
+    UPDATEWEAPON = 158         # {158}{script} Weapon update check (IEnums.h PLI_UPDATEWEAPON)
     UPDATEPACKAGEREQUESTFILE = 159  # Request package file
     RC_FOLDERDELETE = 160      # Delete folder
     UPDATECLASS = 161          # Class request
@@ -155,6 +155,9 @@ class PLI(IntEnum):
 
     SET_ENC_KEY = 252          # Set AES / RC4 encryption key and init vector (IEnums.h:163 PLI_SET_ENC_KEY)
     BUNDLE = 253               # Bundled packets contain multiple packets (IEnums.h:164 PLI_BUNDLE)
+
+    # Old name, kept as an IntEnum alias for existing importers; same id.
+    UPDATESCRIPT = 158         # = UPDATEWEAPON
 
 
 # =============================================================================
@@ -264,8 +267,8 @@ class PLO(IntEnum):
     NPCBYTECODE = 131          # Compiled NPC script
     WEAPONBYTECODE = 132       # {GCHAR name_len}{name}{bytecode} (Weapon.cpp:214)
     CLASSBYTECODE = 133        # {GCHAR name_len}{name}{bytecode} (ScriptClass.cpp:77)
-    GANISCRIPT = 134           # Gani script
-    WEAPONBYTECODE2 = 140      # {GSHORT header_len}{header CSV}{bytecode} (Weapon.cpp:213)
+    GANIBYTECODE = 134         # Gani script (IEnums.h PLO_GANIBYTECODE)
+    HEADEREDBYTECODE = 140     # {GSHORT header_len}{header CSV}{bytecode} (Weapon.cpp:213; IEnums.h PLO_HEADEREDBYTECODE)
     NPCDEL2 = 150              # NPC deleted (with level)
     HIDENPCS = 151             # Hide NPCs
     SAY2 = 153                 # Say/sign text
@@ -322,6 +325,10 @@ class PLO(IntEnum):
     SET_ENC_KEY = 252          # Set AES / RC4 encryption key and init vector (IEnums.h:319 PLO_SET_ENC_KEY)
     BUNDLE = 253               # Bundled packets contain multiple packets (IEnums.h:320 PLO_BUNDLE)
 
+    # Old names, kept as IntEnum aliases for existing importers; same ids.
+    GANISCRIPT = 134           # = GANIBYTECODE
+    WEAPONBYTECODE2 = 140      # = HEADEREDBYTECODE
+
 
 # =============================================================================
 # PLPROP - Player Property IDs
@@ -329,18 +336,18 @@ class PLO(IntEnum):
 class PLPROP(IntEnum):
     """Player property IDs"""
     NICKNAME = 0               # String: Nickname
-    MAXPOWER = 1               # 1 byte: Max hearts
-    CURPOWER = 2               # 1 byte: Current hearts (x2)
-    RUPEESCOUNT = 3            # 3 bytes: Rupees (gInt3)
-    ARROWSCOUNT = 4            # 1 byte: Arrows
-    BOMBSCOUNT = 5             # 1 byte: Bombs
+    FULLHEARTS = 1               # 1 byte: Max hearts
+    HALFHEARTS = 2               # 1 byte: Current hearts (x2)
+    GRALATS = 3            # 3 bytes: Rupees (gInt3)
+    ARROWS = 4            # 1 byte: Arrows
+    BOMBS = 5             # 1 byte: Bombs
     GLOVEPOWER = 6             # 1 byte: Glove level
     BOMBPOWER = 7              # 1 byte: Bomb power
-    SWORDPOWER = 8             # 1 byte + optional image string
-    SHIELDPOWER = 9            # 1 byte + optional image string
+    SWORDIMAGE = 8             # 1 byte + optional image string
+    SHIELDIMAGE = 9            # 1 byte + optional image string
     GANI = 10                  # String: Animation (BOWGIF in pre-2.x)
     HEADIMAGE = 11             # String: Head image
-    CURCHAT = 12               # String: Current chat (above head)
+    MESSAGE = 12               # String: Current chat (above head)
     COLORS = 13                # 5 bytes: Colors
     ID = 14                    # 2 bytes: Player ID
     X = 15                     # 1 byte: X position (x*2 half-tiles)
@@ -349,16 +356,16 @@ class PLPROP(IntEnum):
     DIRECTION = 17             # Alias for SPRITE (direction in lower 2 bits)
     STATUS = 18                # 1 byte: Status flags
     CARRYSPRITE = 19           # 1 byte: Carried sprite
-    CURLEVEL = 20              # String: Current level
-    HORSEGIF = 21              # String: Horse image
+    LEVEL = 20              # String: Current level
+    HORSEIMAGE = 21              # String: Horse image
     HORSEBUSHES = 22           # 1 byte: Horse bushes
     EFFECTCOLORS = 23          # Effect colors
-    CARRYNPC = 24              # Carried NPC ID
+    CARRYNPCID = 24              # Carried NPC ID
     APCOUNTER = 25             # AP counter
     MAGICPOINTS = 26           # 1 byte: Magic points
-    KILLSCOUNT = 27            # 3 bytes: Kills
-    DEATHSCOUNT = 28           # 3 bytes: Deaths
-    ONLINESECS = 29            # 3 bytes: Online seconds
+    KILLS = 27            # 3 bytes: Kills
+    DEATHS = 28           # 3 bytes: Deaths
+    ONLINESECONDS = 29            # 3 bytes: Online seconds
     IPADDR = 30                # IP address
     UDPPORT = 31               # UDP port
     ALIGNMENT = 32             # 1 byte: Alignment (AP)
@@ -371,7 +378,7 @@ class PLPROP(IntEnum):
     GATTRIB3 = 39              # String: Custom attribute 3
     GATTRIB4 = 40              # String: Custom attribute 4
     GATTRIB5 = 41              # String: Custom attribute 5
-    ATTACHNPC = 42             # Attached NPC ID
+    ATTACHNPCID = 42             # Attached NPC ID
     GMAPLEVELX = 43            # GMAP level X
     GMAPLEVELY = 44            # GMAP level Y
     Z = 45                     # Z position
@@ -380,9 +387,9 @@ class PLPROP(IntEnum):
     GATTRIB8 = 48              # String: Custom attribute 8
     GATTRIB9 = 49              # String: Custom attribute 9
     JOINLEAVELVL = 50          # Join/leave level
-    PCONNECTED = 51            # Connected
-    PLANGUAGE = 52             # Language
-    PSTATUSMSG = 53            # Status message
+    DISCONNECT = 51            # Connected
+    LANGUAGE = 52             # Language
+    PLAYERLISTSTATUS = 53            # Status message
     GATTRIB10 = 54             # String: Custom attribute 10
     GATTRIB11 = 55             # String: Custom attribute 11
     GATTRIB12 = 56             # String: Custom attribute 12
@@ -406,16 +413,41 @@ class PLPROP(IntEnum):
     GATTRIB30 = 74             # String: Custom attribute 30
     OSTYPE = 75                # String: OS type (2.19+)
     TEXTCODEPAGE = 76          # 3 bytes: Text codepage (2.19+)
-    UNKNOWN77 = 77             # Unknown
+    ONLINESECONDS2 = 77        # 5 bytes: Online seconds (2)
     X2 = 78                    # 2 bytes: X position (pixels/16)
     Y2 = 79                    # 2 bytes: Y position (pixels/16)
     Z2 = 80                    # 2 bytes: Z position
-    UNKNOWN81 = 81             # Unknown (playerlist placement flag)
+    PLAYERLISTCATEGORY = 81    # Playerlist placement flag
     COMMUNITYNAME = 82         # String: Community name (Reborn v5)
+
+    # 6.x+ (PlayerProps.h PlayerProp::GRALATS2): 5-byte rupee count
+    GRALATS2 = 83
+
+    # Old names, kept as IntEnum aliases for existing importers; same ids.
+    MAXPOWER = 1              # = FULLHEARTS
+    CURPOWER = 2              # = HALFHEARTS
+    RUPEESCOUNT = 3           # = GRALATS
+    ARROWSCOUNT = 4           # = ARROWS
+    BOMBSCOUNT = 5            # = BOMBS
+    SWORDPOWER = 8            # = SWORDIMAGE
+    SHIELDPOWER = 9           # = SHIELDIMAGE
+    CURCHAT = 12              # = MESSAGE
+    CURLEVEL = 20             # = LEVEL
+    HORSEGIF = 21             # = HORSEIMAGE
+    CARRYNPC = 24             # = CARRYNPCID
+    KILLSCOUNT = 27           # = KILLS
+    DEATHSCOUNT = 28          # = DEATHS
+    ONLINESECS = 29           # = ONLINESECONDS
+    ATTACHNPC = 42            # = ATTACHNPCID
+    PCONNECTED = 51           # = DISCONNECT
+    PLANGUAGE = 52            # = LANGUAGE
+    PSTATUSMSG = 53           # = PLAYERLISTSTATUS
+    UNKNOWN77 = 77            # = ONLINESECONDS2
+    UNKNOWN81 = 81            # = PLAYERLISTCATEGORY
 
 
 # Total property count
-PLPROP_COUNT = 83
+PLPROP_COUNT = 84
 
 
 # =============================================================================
@@ -427,8 +459,8 @@ class NPCPROP(IntEnum):
     SCRIPT = 1                 # String (gShort length): Script
     X = 2                      # 1 byte: X position (x*2)
     Y = 3                      # 1 byte: Y position (y*2)
-    POWER = 4                  # 1 byte: Power/health
-    RUPEES = 5                 # 3 bytes: Rupees
+    HALFHEARTS = 4             # 1 byte: Power/health
+    GRALATS = 5                # 3 bytes: Rupees
     ARROWS = 6                 # 1 byte: Arrows/darts
     BOMBS = 7                  # 1 byte: Bombs
     GLOVEPOWER = 8             # 1 byte: Glove power
@@ -466,7 +498,7 @@ class NPCPROP(IntEnum):
     GATTRIB5 = 40              # String: Custom attribute 5
     GMAPLEVELX = 41            # GMAP level X
     GMAPLEVELY = 42            # GMAP level Y
-    UNKNOWN43 = 43             # Unknown
+    Z = 43                     # Z position
     GATTRIB6 = 44              # String: Custom attribute 6
     GATTRIB7 = 45              # String: Custom attribute 7
     GATTRIB8 = 46              # String: Custom attribute 8
@@ -475,7 +507,7 @@ class NPCPROP(IntEnum):
     SCRIPTER = 49              # Scripter name
     NAME = 50                  # NPC name
     TYPE = 51                  # NPC type
-    CURLEVEL = 52              # Current level
+    LEVEL = 52                 # Current level
     GATTRIB10 = 53             # String: Custom attribute 10
     GATTRIB11 = 54             # String: Custom attribute 11
     GATTRIB12 = 55             # String: Custom attribute 12
@@ -500,10 +532,17 @@ class NPCPROP(IntEnum):
     CLASS = 74                 # NPC class (NPC-Server)
     X2 = 75                    # 2 bytes: X position (pixels)
     Y2 = 76                    # 2 bytes: Y position (pixels)
+    Z2 = 77                    # 2 bytes: Z position (NPC.h NPCProp::Z2)
+
+    # Old names, kept as IntEnum aliases for existing importers; same ids.
+    POWER = 4                  # = HALFHEARTS
+    RUPEES = 5                 # = GRALATS
+    UNKNOWN43 = 43             # = Z
+    CURLEVEL = 52              # = LEVEL
 
 
 # Total NPC property count
-NPCPROP_COUNT = 77
+NPCPROP_COUNT = 78
 
 
 # =============================================================================

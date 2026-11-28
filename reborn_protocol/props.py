@@ -97,8 +97,9 @@ def _gattribs(first_id: int, first_index: int, count: int) -> List[PropDesc]:
 # =============================================================================
 
 # PlayerProp. Ids and serializers from FOR_LIST_OF_PLAYER_PROPS; the enum names
-# are GServer-v2's, which differ slightly from reborn_protocol.PLPROP (HEADGIF /
-# BODYIMG / EFFECTCOLORS / DISCONNECT / LANGUAGE / PLAYERLISTSTATUS).
+# are GServer-v2's, which differ from our descriptor keys below (our keys are
+# API: consumers look them up by string; the reference names are on
+# reborn_protocol.PLPROP). Pinned by tests/test_props_descriptor_names.py.
 PLAYER_PROPS: Dict[int, PropDesc] = _table([
     _desc(0, "NICKNAME", Wire.STRING),
     _desc(1, "MAXPOWER", Wire.GBYTE, 1),
@@ -158,8 +159,8 @@ PLAYER_PROPS: Dict[int, PropDesc] = _table([
     _desc(80, "Z2", Wire.PIXEL),
     _desc(81, "PLAYERLISTCATEGORY", Wire.GBYTE, 1),
     _desc(82, "COMMUNITYNAME", Wire.STRING),
-    # Absent from FOR_LIST_OF_PLAYER_PROPS; pyReborn has always skipped it as a
-    # GBYTE5 against live v6 servers, so the width is kept rather than guessed at.
+    # Reference enum name PlayerProp::GRALATS2 (PlayerProps.h, 6.x+ second rupee
+    # count, Player.h PropertyNumeric<GBYTE5>); our key stays UNKNOWN83.
     _desc(83, "UNKNOWN83", Wire.GBYTE, 5),
 ])
 
@@ -209,8 +210,6 @@ NPC_PROPS: Dict[int, PropDesc] = _table([
     _desc(74, "CLASS", Wire.LONGSTRING),
     _desc(75, "X2", Wire.PIXEL),
     _desc(76, "Y2", Wire.PIXEL),
-    # Z2 exists in FOR_LIST_OF_NPC_PROPS but not in reborn_protocol.NPCPROP,
-    # whose enum stops at Y2 = 76.
     _desc(77, "Z2", Wire.PIXEL),
 ])
 
