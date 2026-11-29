@@ -1,0 +1,59 @@
+THIRD-PARTY NOTICES
+
+reborn_protocol/link3d/ contains modified ports of third-party code and data.
+
+1. 3D engine reproduction (Apache License 2.0)
+   Project: graal-client-repro, https://github.com/squirelworks/graal-client-repro
+   (checked out at third-party/graal-client-repro, commit
+   6c97ad5a24acfcc3cafdc1ba739fa42f0ac6ac4f). Licence: Apache-2.0; the full text
+   is in LICENSES/Apache-2.0.txt. The upstream files carry no copyright header;
+   the copyright belongs to the upstream project's contributors (squirelworks and
+   contributors).
+   Ported from (C++ to Python), with changes:
+     common/cpp/graal3dengine/src/bits.cpp           -> link3d/bitstream.py
+     common/cpp/graal3dengine/src/link.cpp           -> link3d/oob.py, packets.py,
+                                                        events.py, gamesection.py,
+                                                        bigdata.py, link.py
+     common/cpp/graal3dengine/src/world.cpp          -> link3d/objects.py, ghosts.py
+     common/cpp/graal3dengine/render/terrain.cpp     -> link3d/terrain.py (chunk
+                                                        decoder and encoder only)
+   Test vectors in tests/fixtures/link3d_vectors.json come from the same
+   project's tests/vectors.hpp and from the Graal_analysis notes (below).
+   Changes: translated to Python; sans-IO structure (no sockets or clocks);
+   bounds checks and caps on every read and table; a decode error type instead
+   of zero-fill on overrun; guaranteed events that fail to decode still advance
+   the event sequence; the event window counts events in flight; the seihai3d
+   extension, protocol 19 and the movement-object glide are not ported. These
+   files are modified versions, not the original.
+
+2. Torque3D string Huffman frequency table (MIT)
+   Source: Torque3D, Engine/source/core/stream/bitStream.cpp, as reproduced in
+   third-party/graal-client-repro/common/cpp/third_party/torque3d/huffman.cpp and
+   in third-party/Graal_analysis/torque/tools/tbits.py (the two tables are
+   identical). Used in link3d/huffman.py.
+
+   Copyright (c) 2012 GarageGames, LLC
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to
+   deal in the Software without restriction, including without limitation the
+   rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+   sell copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+   IN THE SOFTWARE.
+
+3. Wire-format notes (behaviour descriptions and hex vectors)
+   Project: Graal_analysis (third-party/Graal_analysis, commit
+   7cd3e716c245981416d3df75c0114f0c19bfc73c): documentation CC-BY-4.0, code
+   Apache-2.0 (its LICENSE and LICENSE-CODE). tests/fixtures/link3d_vectors.json
+   reproduces hex vectors from torque/udp-session.md, with attribution here.

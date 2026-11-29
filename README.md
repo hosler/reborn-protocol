@@ -130,3 +130,13 @@ The codec frames packets with a 2-byte big-endian length prefix:
 ## License
 
 The MIT License applies. See the LICENSE file.
+
+### 3D link (`reborn_protocol.link3d`)
+
+Sans-IO client for the 3D game client's UDP link (protocols 24 and 21):
+`Link3D.datagram_received(data, now)`, `poll(now)` (datagrams to send) and
+`drain_events()` (typed events: connected, rejected, ghosts, control object,
+camera, terrain chunks, remote commands, text-channel messages, login steps).
+No sockets, threads or clock inside; malformed server input is dropped and
+counted in `Link3D.stats`. Parts are modified ports of third-party code; see
+`NOTICE` and `LICENSES/Apache-2.0.txt`.

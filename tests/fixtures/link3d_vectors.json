@@ -1,0 +1,134 @@
+{
+ "_about": "Hex vectors for reborn_protocol.link3d, lower-case, byte 0 first, LSB-first bit packing. Sources: third-party/Graal_analysis/torque/udp-session.md (real 5.12 client [run] and test-server [srv] bytes) and third-party/graal-client-repro/common/cpp/graal3dengine/tests/vectors.hpp (identical hex, compared 2026-11-28). bit_len is given for ghost payloads (hex zero padded). Hex only: expected field values live in tests/test_link3d_vectors.py.",
+ "vectors": [
+  {
+   "name": "connect_request_5.12_71B",
+   "direction": "C->S",
+   "hex": "2000040000000102030405060708090a0b0c0d0e0f1d6213fd6a4af4185809000000e0ffffffff41ac650e47670c0000000c00008008d1e976dc8548169b000000c082de7f0300",
+   "byte_len": 71,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:185",
+   "vectors_hpp": "kConnectRequest"
+  },
+  {
+   "name": "challenge_request_seq0x400",
+   "direction": "C->S",
+   "hex": "1a00040000",
+   "byte_len": 5,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:164"
+  },
+  {
+   "name": "challenge_response_digest_00_0f",
+   "direction": "S->C",
+   "hex": "1e00040000000102030405060708090a0b0c0d0e0f",
+   "byte_len": 21,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:165"
+  },
+  {
+   "name": "connect_accept_empty_table",
+   "direction": "S->C",
+   "hex": "24000400003000000000",
+   "byte_len": 10,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:191",
+   "vectors_hpp": "kAcceptEmpty"
+  },
+  {
+   "name": "connect_accept_full_276B",
+   "direction": "S->C",
+   "hex": "24000400000100001aac96e82d0340006470ae5022c6b196ad05000168e15ca1448c632d5bebfa7a304e500b0003d0c2b94289184fe7acbfebebc138412d00104085d844bfe26ef1180240011c984e2a01c0000e4c3d058003c8b07eb3648a188a270100012a3838e12d62289e048004a8b039997a92e77e860100002322b8774ec8d5664f93b8f404032000464470ef9c90534883b8f4040340005aaca6448f81955cdf5af61f979e60000c408bd8591b748e222b6dc5dde231c4a527180004d0c1ed610ac6d4c7a52718000550a2eb91c2afa6082585b8f40403c0004a747d64f3dfa0eb8766884b4f30000e60c4facd9269b5d9d3242e3dc10040801aeb374ba6ae8f6cfe1bc8b10e09dfe2d213c000000000",
+   "byte_len": 276,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:201-205",
+   "vectors_hpp": "kAcceptFull"
+  },
+  {
+   "name": "client_data_packet_1",
+   "direction": "C->S",
+   "hex": "0500000441b800000000000000000000000000",
+   "byte_len": 19,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:208",
+   "vectors_hpp": "kClientData1"
+  },
+  {
+   "name": "client_data_packet_2",
+   "direction": "C->S",
+   "hex": "0900000800000000000000000000000000",
+   "byte_len": 17,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:209",
+   "vectors_hpp": "kClientData2"
+  },
+  {
+   "name": "gameobject_create_471bits",
+   "direction": "ghost payload (S->C)",
+   "hex": "6d887574de1b5979938ddce9c2c81df6bb2f1d431300000000000000000000f00700000000000000000000f00700000000e8c0c8ddffffff7f2400",
+   "byte_len": 59,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:491",
+   "bit_len": 471,
+   "vectors_hpp": "kGameObject"
+  },
+  {
+   "name": "gameobject_empty_update_13bits",
+   "direction": "game section / ghost payload",
+   "hex": "0000",
+   "byte_len": 2,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:494",
+   "bit_len": 13
+  },
+  {
+   "name": "sun_379bits",
+   "direction": "ghost payload (S->C)",
+   "hex": "1d987ab2699ef8b1699ef8b1699ef86d6666fa696666fa696666fa010000fcd1ccccf4d1ccccf4999999f5010000fc01",
+   "byte_len": 48,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:499",
+   "bit_len": 379,
+   "vectors_hpp": "kSun"
+  },
+  {
+   "name": "sky_956bits",
+   "direction": "ghost payload (S->C)",
+   "hex": "1d984e2a0100f4874c69938a6cb368b749456610ed36a9c8769368b7494536b668b74945e6eb68b7494516080000e0473333e3a79999e9070000002000a09999d9473333e3c7ccccec0700000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000",
+   "byte_len": 120,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:505-506",
+   "bit_len": 956,
+   "vectors_hpp": "kSky"
+  },
+  {
+   "name": "server_seq1_142B_phase1_and_ghosts",
+   "direction": "S->C",
+   "hex": "05084002080108000d004ab8b835569a421aeccdd95ebc001880203062007b4107a69e6c9a277e6c9a277e6c9a277e9b99997e9a99997e9a99997e0000007f3433337d3433337d6666667d0000007f4600d7411b621d9df74656de642377ba307287fdee4bc7d00400000000000000000000fc0100000000000000000000fc01000000003a3072f7ffffff1f0900",
+   "byte_len": 142,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:517-519",
+   "vectors_hpp": "kServer[0]"
+  },
+  {
+   "name": "server_seq2_28B_phase2",
+   "direction": "S->C",
+   "hex": "09104006080908400d084ab8b835569a421aeccdd97eff0260008201",
+   "byte_len": 28,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:525",
+   "vectors_hpp": "kServer[1]"
+  },
+  {
+   "name": "server_seq3_13B_control_object",
+   "direction": "S->C",
+   "hex": "0d18400e989300002000000000",
+   "byte_len": 13,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:531",
+   "vectors_hpp": "kServer[2]"
+  },
+  {
+   "name": "server_seq4_6B_keepalive",
+   "direction": "S->C",
+   "hex": "1120401e0800",
+   "byte_len": 6,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:537",
+   "vectors_hpp": "kServer[3]"
+  },
+  {
+   "name": "server_seq5_6B_keepalive",
+   "direction": "S->C",
+   "hex": "1528403e0800",
+   "byte_len": 6,
+   "source": "third-party/Graal_analysis/torque/udp-session.md:543",
+   "vectors_hpp": "kServer[4]"
+  }
+ ]
+}
