@@ -123,13 +123,27 @@ class ClientGameSection:
     control_index: Optional[int]
     own_sections: Optional[int]    # None when no own update
     fov: Optional[int]
+    #: The own update was read as a Camera's (the control index named ``camera_index``).
+    camera: bool = False
+    #: The object the own update was read into (``own``, or ``camera_own`` for a Camera report).
+    state: Optional[GameObjectState] = None
 
 
-def read_client_game_section(r: BitReader, own: GameObjectState, camera_control: bool = False) -> ClientGameSection:
-    """Read what a client wrote (for servers and tests). ``own`` is the server's copy, updated."""
+def read_client_game_section(r: BitReader, own: GameObjectState, camera_control: bool = False,
+                             camera_index: Optional[int] = None,
+                             camera_own: Optional[GameObjectState] = None) -> ClientGameSection:
+    """Read what a client wrote (for servers and tests). ``own`` is the server's copy, updated.
+
+    ``camera_control`` says the sender's control object is a Camera. A server that does not know that
+    beforehand gives ``camera_index`` (the ghost index of its Camera) and ``camera_own`` (its copy of the
+    camera's GameObject state): when the client names that index the update is read into ``camera_own``
+    with the Camera's two trailing flags, and ``ClientGameSection.camera`` is set."""
     first_person = r.flag()
     position = (r.f32(), r.f32(), r.f32())
     index = r.bits(12) if r.flag() else None
+    if camera_index is not None and camera_own is not None and index == camera_index:
+        camera_control = True
+        own = camera_own
     sections = None
     if r.flag():
         sections = read_game_object_update(r, own)
@@ -140,7 +154,7 @@ def read_client_game_section(r: BitReader, own: GameObjectState, camera_control:
                 if r.flag():
                     r.bits(12)
     fov = r.bits(8) if r.flag() else None
-    return ClientGameSection(first_person, position, index, sections, fov)
+    return ClientGameSection(first_person, position, index, sections, fov, camera_control, own)
 
 
 def write_server_game_section(w: BitWriter, control: Optional[Tuple[int, int]] = None,

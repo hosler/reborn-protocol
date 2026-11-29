@@ -49,7 +49,7 @@ from .objects import (CameraState, GameObjectState, SkyState, SunState, TerrainB
                       write_sky_update, write_sun_update, write_terrain_block_update)
 from .packets import PT_ACK, PT_DATA, PT_PING, PacketState, SentPacket, read_header, write_header
 from .scene import (FLAG_PLAYER, CompiledTerrain, Scene, SceneObject, clean_text, clean_vec, facing, finite,
-                    object_state, validate_object, validate_scene)
+                    PreparedObject, object_state, prepare_object, validate_scene)
 from .server_handshake import EVENT_CLASSES, EVENT_IDS, OBJECT_IDS, accept_packet
 
 # Timing, seconds.
@@ -88,6 +88,18 @@ class ClientUpdate:
 
 
 @dataclass
+class ClientCameraUpdate:
+    """The client flies its Camera: the control index it reported names the link's camera ghost. ``sections``
+    are the sections read that matter here (transform 5); position, axis and angle are the sanitised values.
+    The camera ghost itself is left as it is."""
+
+    position: Vec3
+    axis: Vec3
+    angle: float
+    sections: int
+
+
+@dataclass
 class RemoteCommandReceived:
     name: str
     args: Tuple[Union[str, int, None], ...]
@@ -120,7 +132,7 @@ class LinkClosed:
     reason: str
 
 
-ServerEvent = Union[ClientUpdate, RemoteCommandReceived, TextReceived, TerrainRequested, MissionProgress, LinkClosed]
+ServerEvent = Union[ClientUpdate, ClientCameraUpdate, RemoteCommandReceived, TextReceived, TerrainRequested, MissionProgress, LinkClosed]
 
 
 class ServerLinkState(enum.Enum):
@@ -213,7 +225,11 @@ def _finite_vec(v: Vec3, limit: float = MAX_COORDINATE) -> bool:
 
 class ServerLink:
     def __init__(self, request: oob.ConnectRequest, now: float, scene: Optional[Scene] = None, *,
-                 address: Any = None, hold_cap_s: float = 15.0) -> None:
+                 address: Any = None, hold_cap_s: float = 15.0, accept_camera_reports: bool = False) -> None:
+        """``accept_camera_reports``: a client whose control index names the camera ghost is read as flying a
+        Camera and surfaces a :class:`ClientCameraUpdate`. Off by default: the link delivers the player as the
+        control object, so a report naming the camera is a wrong control index."""
+        self._accept_camera_reports = accept_camera_reports
         self.request = request
         self.address = address
         self.connect_sequence = request.sequence & 0xFFFFFFFF
@@ -240,6 +256,7 @@ class ServerLink:
         self._objects: Dict[Hashable, _ObjectGhost] = {}
         self._player = SceneObject("player", name="Player_" + self.account, nickname=self.nickname, flags=FLAG_PLAYER)
         self._player_ghost: Optional[_ObjectGhost] = None
+        self._camera_ghost: Optional[_CameraGhost] = None
         self._sun_ghost: Optional[_WholeGhost] = None
         self._sky_ghost: Optional[_WholeGhost] = None
         self._terrain_todo: Deque[Tuple[int, int]] = deque()
@@ -331,7 +348,8 @@ class ServerLink:
                   spawn[2] + finite(scene.camera_offset[2]))
         pos, axis, angle = facing(cam_at, spawn)
         cam = SceneObject("camera", name="Camera_" + self.account, position=pos, axis=axis, angle=angle, flags=0)
-        self._ghosts.add(("camera",), _CameraGhost(object_state(cam)))
+        self._camera_ghost = _CameraGhost(object_state(cam))
+        self._ghosts.add(("camera",), self._camera_ghost)
         self._sync_sun_sky(scene)
         for o in scene.objects:
             self.upsert_object(o)
@@ -364,20 +382,24 @@ class ServerLink:
 
     def upsert_object(self, obj: SceneObject) -> bool:
         """Add an object, or update the sections of it that changed. False when refused (table full).
-        Raises ``ValueError`` for a malformed object."""
-        validate_object(obj)
-        state = object_state(obj)
-        g = self._objects.get(obj.key)
+        Raises ``ValueError`` for a malformed object. Same as ``upsert_prepared(prepare_object(obj))``."""
+        return self.upsert_prepared(prepare_object(obj))
+
+    def upsert_prepared(self, prepared: PreparedObject) -> bool:
+        """:meth:`upsert_object` for an object already built by :func:`~.scene.prepare_object`, so a
+        host sending one object to many links validates and cleans it once. False when refused."""
+        key, state = prepared.key, prepared.state
+        g = self._objects.get(key)
         if g is None:
             g = _ObjectGhost(state)
-            if self._ghosts.add(("obj", obj.key), g) is None:
+            if self._ghosts.add(("obj", key), g) is None:
                 return False
-            self._objects[obj.key] = g
+            self._objects[key] = g
             return True
         mask = diff_sections(g.state, state)
         g.state = state
         if mask:
-            self._ghosts.mark(("obj", obj.key), mask)
+            self._ghosts.mark(("obj", key), mask)
         return True
 
     def remove_object(self, key: Hashable) -> None:
@@ -523,7 +545,11 @@ class ServerLink:
             if r.flag():  # max rate
                 r.bits(20)
             own = (self._player_ghost.state.copy() if self._player_ghost is not None else GameObjectState())
-            cg = read_client_game_section(r, own)
+            cam_index = self._ghosts.index_of(("camera",)) if self._camera_ghost is not None and self._accept_camera_reports else None
+            cg = read_client_game_section(
+                r, own, camera_index=cam_index,
+                camera_own=(self._camera_ghost.state.copy()
+                            if self._camera_ghost is not None and self._accept_camera_reports else None))
             loose, held = self._read_event_sections(r)
         except DecodeError as e:
             raise EventFramingError(str(e)) from e
@@ -578,6 +604,9 @@ class ServerLink:
     def _apply_client_state(self, cg: Any, own: GameObjectState, now: float) -> None:
         if self._mission.control is not Control.DELIVERED or self._player_ghost is None:
             return  # before the control object the client sends zeros and an echo of its shape
+        if cg.camera and cg.control_index == self._ghosts.index_of(("camera",)):
+            self._apply_client_camera(cg, cg.state)
+            return
         if cg.control_index is not None and cg.control_index != self._ghosts.index_of(("player",)):
             self.stats.bad_control_index += 1
             return
@@ -613,6 +642,16 @@ class ServerLink:
             # The ghost snapshot follows silently: the client already shows its own object.
             self._player_ghost.state = object_state(p)
             self._emit(ClientUpdate(p.position, changed, replace(p)))
+
+    def _apply_client_camera(self, cg: Any, own: GameObjectState) -> None:
+        sections = (cg.own_sections or 0) & _TRANSFORM
+        if not sections:
+            return
+        if _finite_vec(own.position) and _finite_vec(own.axis, 1e3) and math.isfinite(own.angle) \
+                and abs(own.angle) <= 1e3:
+            self._emit(ClientCameraUpdate(own.position, own.axis, own.angle, sections))
+        else:
+            self.stats.bad_position += 1
 
     def _deliver(self, ev: Any, now: float) -> None:
         if isinstance(ev, NetStringEvent):

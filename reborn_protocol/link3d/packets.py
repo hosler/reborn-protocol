@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Deque, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .bitstream import BitReader, BitWriter, DecodeError
 
@@ -66,6 +66,8 @@ class SentPacket:
     seq: int
     recv_seq_at_send: int
     events: List[Any] = field(default_factory=list)
+    #: Own-object sections this packet carried (section bit -> generation of the value written).
+    own: Dict[int, int] = field(default_factory=dict)
 
 
 class PacketState:

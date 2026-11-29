@@ -22,6 +22,7 @@ movement-object glide (a policy of the reproduction, not wire behaviour).
 from __future__ import annotations
 
 import enum
+import math
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
@@ -35,12 +36,13 @@ from .events import (CONNECTION_MESSAGE, MSG_GHOST_ALWAYS_DONE, MSG_READY_FOR_NO
                      read_event_payload)
 from .gamesection import read_server_game_section, write_client_game_section
 from .ghosts import GhostChange, GhostTable, read_ghost_section
-from .limits import (MAX_DATAGRAM_BYTES, MAX_IN_FLIGHT, MAX_PENDING_EVENTS, MAX_TERRAIN_EVENTS_PER_PACKET,
+from .limits import (MAX_CHAT_BYTES, MAX_NICKNAME_BYTES, MAX_COORDINATE, MAX_DATAGRAM_BYTES, MAX_IN_FLIGHT, MAX_PENDING_EVENTS, MAX_TERRAIN_EVENTS_PER_PACKET,
                      MAX_TEXT_LINES, MAX_UNDECODABLE_RUN)
 from .link_events import (CameraSelected, Connected, ConnectionMessage, ControlObject, Disconnected, FieldOfView, GhostCreated,
                           GhostDeleted, GhostUpdated, LinkEvent, LoginStep, Rejected, RemoteCommand,
                           TerrainChunkReceived, TextChannelMessage)
 from .objects import GameObjectState, Vec3, section_bit
+from .scene import clean_axis_angle
 from .packets import PT_ACK, PT_DATA, PT_PING, PacketState, SentPacket, read_header, write_header
 from .terrain import decode_compressed_chunk
 
@@ -83,6 +85,34 @@ class LinkStats:
     unsendable: int = 0         # the server's class table lacked the event class
     events_overflowed: int = 0  # typed events discarded because the owner did not drain them
     internal_errors: int = 0    # an unexpected exception inside datagram_received (a bug)
+
+
+def _is_number(v: object) -> bool:
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+
+def _checked_vec(v: object, limit: float) -> Optional[Vec3]:
+    """Three finite numbers clamped to +-``limit``, or None for anything else."""
+    try:
+        parts = tuple(v)  # type: ignore[call-overload]
+    except TypeError:
+        return None
+    if len(parts) != 3 or not all(_is_number(c) for c in parts):
+        return None
+    return tuple(max(-limit, min(limit, float(c))) for c in parts)  # type: ignore[return-value]
+
+
+def _clean_line(s: object, limit: int) -> Optional[str]:
+    """Latin-1 text with control characters dropped and at most ``limit`` characters; None for non-text."""
+    if not isinstance(s, str):
+        return None
+    kept = (ch if ord(ch) < 256 else "?" for ch in s if ord(ch) >= 32 and ord(ch) != 127 and not 0x80 <= ord(ch) < 0xA0)
+    out = []
+    for ch in kept:
+        if len(out) >= limit:
+            break
+        out.append(ch)
+    return "".join(out)
 
 
 class Link3D:
@@ -131,6 +161,12 @@ class Link3D:
         self._send_own_state = False
         self._send_camera_state = False
         self._dirty_transform = False
+        # Own-object sections reported until a packet carrying the newest value is acknowledged:
+        # section bit -> generation of the newest change. ``_own_written`` is what the data packet
+        # being built carries (recorded on its SentPacket).
+        self._own_pending: Dict[int, int] = {}
+        self._own_gen = 0
+        self._own_written: Dict[int, int] = {}
         self._own_position: Vec3 = (0.0, 0.0, 0.0)
         self._started = self._last_resend = 0.0
         self._last_heard = self._last_send = self._last_progress = self._last_ping = 0.0
@@ -188,25 +224,107 @@ class Link3D:
         if self.state is not LinkState.CLOSED:
             self.state = LinkState.CLOSED
 
-    def set_position(self, position: Vec3) -> None:
-        """Move the client's own GameObject control object; sent in the next data packet."""
-        self._own_position = tuple(position)  # type: ignore[assignment]
-        g = self.ghosts.get(self.control_index)
-        if g is not None and g.class_name == "GameObject":
+    def _control_ghost(self, class_name: str) -> Any:
+        g = self.ghosts.get(self.control_index) if self.control_index >= 0 else None
+        return g if g is not None and g.class_name == class_name else None
+
+    def _mark_own(self, section: int) -> None:
+        self._own_gen += 1
+        self._own_pending[section] = self._own_gen
+
+    def set_position(self, position: Vec3) -> bool:
+        """Move the client's own GameObject control object; sent in the next data packet.
+
+        Non-finite or malformed values are refused (False, nothing changes); magnitudes are clamped
+        to +-``MAX_COORDINATE``. The position is remembered even before a control object exists."""
+        pos = _checked_vec(position, MAX_COORDINATE)
+        if pos is None:
+            return False
+        self._own_position = pos
+        g = self._control_ghost("GameObject")
+        if g is not None:
             st = g.state.copy()
-            st.position = self._own_position
+            st.position = pos
             st.has_transform = True
             g.state = st
             self._dirty_transform = True
+        return True
 
-    def set_transform(self, position: Vec3, axis: Vec3, angle: float) -> None:
-        self.set_position(position)
-        g = self.ghosts.get(self.control_index)
-        if g is not None and g.class_name == "GameObject":
+    def set_transform(self, position: Vec3, axis: Vec3, angle: float) -> bool:
+        """Position, rotation axis and angle (radians) of the own GameObject. False when refused.
+
+        Same cleaning as the server applies: axis and angle are bounded to +-1000, a zero axis becomes (0, 0, 1)."""
+        pos = _checked_vec(position, MAX_COORDINATE)
+        ax = _checked_vec(axis, 1.0e3)
+        if pos is None or ax is None or not _is_number(angle):
+            return False
+        ax, ang = clean_axis_angle(ax, angle)
+        self.set_position(pos)
+        g = self._control_ghost("GameObject")
+        if g is not None:
             st = g.state.copy()
-            st.axis = tuple(axis)  # type: ignore[assignment]
-            st.angle = angle
+            st.axis = ax
+            st.angle = ang
             g.state = st
+        return True
+
+    def set_camera_transform(self, position: Vec3, axis: Vec3, angle: float) -> bool:
+        """Position and rotation of the control object when it is a Camera (the section-5 transform of its
+        GameObject update). Sent until a packet carrying it is acknowledged. False without a Camera control
+        object or when refused."""
+        g = self._control_ghost("Camera")
+        pos = _checked_vec(position, MAX_COORDINATE)
+        ax = _checked_vec(axis, 1.0e3)
+        if g is None or pos is None or ax is None or not _is_number(angle):
+            return False
+        ax, ang = clean_axis_angle(ax, angle)
+        st = g.state.copy()
+        st.object.position = pos
+        st.object.axis = ax
+        st.object.angle = ang
+        st.object.has_transform = True
+        g.state = st
+        self._mark_own(section_bit(5))
+        return True
+
+    def set_chat(self, text: object) -> bool:
+        """Set the own GameObject's chat line (section 9). Control characters are dropped and the line is cut
+        to ``MAX_CHAT_BYTES``. A changed line is sent in every data packet until one carrying it is acknowledged
+        or a newer value replaces it; an unchanged one sends nothing. False without a GameObject or for non-text."""
+        g = self._control_ghost("GameObject")
+        line = _clean_line(text, MAX_CHAT_BYTES)
+        if g is None or line is None:
+            return False
+        if g.state.chat != line or section_bit(9) in self._own_pending:
+            st = g.state.copy()
+            st.chat = line
+            g.state = st
+            self._mark_own(section_bit(9))
+        return True
+
+    def set_nickname(self, nickname: object, color: Optional[Sequence[int]] = None) -> bool:
+        """Set the own GameObject's nickname (section 12; a server reading it accepts it, the stock client never
+        sends it after login). ``color`` is four 0..255 values (R, G, B, A). Resent until acknowledged."""
+        g = self._control_ghost("GameObject")
+        name = _clean_line(nickname, MAX_NICKNAME_BYTES)
+        if g is None or name is None:
+            return False
+        col = g.state.nick_color
+        if color is not None:
+            try:
+                vals = tuple(color)
+                if len(vals) != 4 or any(isinstance(c, bool) or not isinstance(c, int) for c in vals):
+                    return False
+            except TypeError:
+                return False
+            col = tuple(max(0, min(255, c)) for c in vals)
+        if g.state.nickname != name or col != g.state.nick_color or section_bit(12) in self._own_pending:
+            st = g.state.copy()
+            st.nickname = name
+            st.nick_color = col
+            g.state = st
+            self._mark_own(section_bit(12))
+        return True
 
     def send_remote_command(self, name: str, *args: Union[str, int, None]) -> bool:
         """Queue a guaranteed RemoteCommandEvent (plain-string name). False when it cannot be sent."""
@@ -276,6 +394,10 @@ class Link3D:
         if self._pk.highest_acked > before:
             self._last_progress = now
         self._sender.requeue_lost([e for p in lost for e in p.events])
+        for p in delivered:
+            for section, gen in p.own.items():
+                if self._own_pending.get(section, gen + 1) <= gen:
+                    del self._own_pending[section]
         advance = self._pk.note_received(seq)
         if h.ptype == PT_PING:
             self._queue_ack()
@@ -408,6 +530,7 @@ class Link3D:
                 self.server_time_ms = cu.server_time_ms
                 if self.control_index != cu.index:
                     self.control_index = cu.index
+                    self._own_pending.clear()
                     self._send_own_state = cu.class_name == "GameObject"
                     self._send_camera_state = cu.class_name == "Camera"
                     self._emit(ControlObject(cu.index, cu.server_time_ms, cu.class_name))
@@ -579,12 +702,14 @@ class Link3D:
             w.bits(RATE_DELAY_MS, 10)
             w.bits(PACKET_BYTES, 10)
         self._first_data_sent = True
+        self._own_written = {}
         self._write_game_section(w)
+        own_written, self._own_written = self._own_written, {}
         w.flag(False)  # no unguaranteed events
         sent = self._sender.pack(w, self._event_ids, self._oldest_in_flight_event(), (PACKET_BYTES - 50) * 8)
         w.flag(False)  # end of guaranteed events
         w.flag(False)  # the client ghosts nothing
-        self._pk.in_flight.append(SentPacket(self._pk.send_seq, self._pk.last_recv, sent))
+        self._pk.in_flight.append(SentPacket(self._pk.send_seq, self._pk.last_recv, sent, own_written))
         self._out.append(w.to_bytes())
         self._last_send = now
 
@@ -600,6 +725,7 @@ class Link3D:
         if camera:
             obj.flags = 0
             sections = (section_bit(5) | section_bit(13)) if self._send_camera_state else 0
+            sections |= self._take_pending(section_bit(5))
             self._send_camera_state = False
         else:
             # The first packet after the control object carries its shape,
@@ -607,10 +733,20 @@ class Link3D:
             sections = (section_bit(3) | section_bit(5) | section_bit(13)) if self._send_own_state else 0
             if self._dirty_transform:
                 sections |= section_bit(5)
+            sections |= self._take_pending(section_bit(9) | section_bit(12))
             self._send_own_state = False
             self._dirty_transform = False
         write_client_game_section(w, g.state.object.position if camera else g.state.position, g.index, obj,
                                   sections, camera_control=camera)
+
+    def _take_pending(self, allowed: int) -> int:
+        """The pending own sections among ``allowed``, recorded as carried by the packet being written."""
+        out = 0
+        for section, gen in self._own_pending.items():
+            if section & allowed:
+                out |= section
+                self._own_written[section] = gen
+        return out
 
     def _tick_connected(self, now: float) -> None:
         if self._pk.in_flight and now - self._last_progress >= PING_S and now - self._last_ping >= PING_S:
@@ -625,7 +761,7 @@ class Link3D:
             for name, payload in encode_text_message(transfer, "", "events", "", text):
                 self._queue_event(name, payload)
         due = now - self._last_send
-        if (self._sender.pending or self._dirty_transform) and due >= MIN_DATA_INTERVAL_S:
+        if (self._sender.pending or self._dirty_transform or self._own_pending) and due >= MIN_DATA_INTERVAL_S:
             self._queue_data_packet(now)
         elif due >= KEEPALIVE_S:
             self._queue_data_packet(now)

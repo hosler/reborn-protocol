@@ -81,6 +81,23 @@ def object_state(o: SceneObject) -> GameObjectState:
         flags=int(o.flags) & 0xFFFF)
 
 
+@dataclass(frozen=True)
+class PreparedObject:
+    """An object's validated, sanitised wire state, built once by :func:`prepare_object` and applied
+    to any number of links with :meth:`~.server_link.ServerLink.upsert_prepared`. The instance is
+    immutable and holds no per-link state; ``state`` is shared by every link that applies it and is
+    never modified by them (treat it as read-only)."""
+
+    key: Hashable
+    state: GameObjectState
+
+
+def prepare_object(o: SceneObject) -> PreparedObject:
+    """Validate ``o`` (``ValueError`` exactly as :func:`validate_object`) and build its wire state."""
+    validate_object(o)
+    return PreparedObject(o.key, object_state(o))
+
+
 @dataclass
 class CompiledTerrain:
     chunks: Dict[Tuple[int, int], StreamChunk]
