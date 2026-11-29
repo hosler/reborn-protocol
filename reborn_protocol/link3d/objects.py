@@ -18,7 +18,8 @@ from dataclasses import dataclass, field, replace
 from typing import List, Tuple
 
 from .bitstream import BitReader, BitWriter, DecodeError
-from .limits import MAX_MOVEMENT_LIST, MAX_SKY_FOG_VOLUMES
+from .limits import (MAX_MOVEMENT_LIST, MAX_SKY_FOG_VOLUMES, MAX_SQUARE_SIZE, MAX_TEXTURE_LIST_BYTES, MAX_WRITE_BITS,
+                     MIN_SQUARE_SIZE)
 
 Vec3 = Tuple[float, float, float]
 
@@ -117,7 +118,8 @@ def read_game_object_update(r: BitReader, o: GameObjectState) -> int:
             o.movement = MovementData()
         o.movetype = kind
         o.has_movement = kind in MOVETYPES
-    # Section 7's flag is always on the wire; its data only while a movement object exists.
+    # Section 7's flag is always on the wire; its data only while a movement object exists (so a
+    # parse depends on the existing state's ``has_movement``).
     if r.flag() and o.has_movement:
         got |= section_bit(7)
         o.movement = _read_movement(r, o.movetype)
@@ -245,6 +247,39 @@ def read_camera_update(r: BitReader, c: CameraState) -> int:
     return got
 
 
+def write_camera_update(w: BitWriter, c: CameraState, sections: int) -> None:
+    """A Camera update: the GameObject sections, then no mode and no followed ghost.
+
+    The mode and follow flags are written absent: their layout has only a thin lab check, so
+    this release leaves them to the client's scripts.
+    """
+    write_game_object_update(w, c.object, sections)
+    w.flag(False)
+    w.flag(False)
+
+
+def full_game_object_mask(o: GameObjectState) -> int:
+    """The sections a create carries: name, shape, transform and flags always, the rest when set."""
+    m = section_bit(1) | section_bit(3) | section_bit(5) | section_bit(13)
+    if o.scale != (0.0, 0.0, 0.0):
+        m |= section_bit(2)
+    if o.skin:
+        m |= section_bit(4)
+    if o.chat:
+        m |= section_bit(9)
+    if any(o.attr):
+        m |= section_bit(11)
+    if o.nickname:
+        m |= section_bit(12)
+    return m
+
+
+def check_write_size(w: BitWriter) -> None:
+    """Raise when a payload would wrap the int14 bit length (a real client crashes on that)."""
+    if w.pos > MAX_WRITE_BITS:
+        raise ValueError("payload of %d bits over the 14-bit length" % w.pos)
+
+
 # -- Sun ----------------------------------------------------------------------------
 
 
@@ -268,6 +303,18 @@ def read_sun_update(r: BitReader, s: SunState) -> None:
     s.direction = _vec(r)
     s.color = (r.f32(), r.f32(), r.f32(), r.f32())
     s.ambient = (r.f32(), r.f32(), r.f32(), r.f32())
+
+
+def write_sun_update(w: BitWriter, s: SunState) -> None:
+    """The whole Sun (init 1); layout bit-exact against the 379-bit vector."""
+    w.flag(True)
+    w.pstring(s.name)
+    for v in s.direction:
+        w.f32(v)
+    for v in s.color:
+        w.f32(v)
+    for v in s.ambient:
+        w.f32(v)
 
 
 # -- Sky ----------------------------------------------------------------------------
@@ -346,6 +393,46 @@ def read_sky_update(r: BitReader, s: SkyState) -> None:
                 r.u32()
 
 
+def write_sky_update(w: BitWriter, s: SkyState) -> None:
+    """The whole Sky (init 1, material list 1, no storm fog, trailing flags 0,0,1,0,0,0,0).
+
+    Bit-exact against the 956-bit vector. The cloud layers are written as the state carries
+    them (three, as the reader requires).
+    """
+    if len(s.fog_volumes) > MAX_SKY_FOG_VOLUMES:
+        raise ValueError("too many sky fog volumes")
+    if len(s.clouds) != 3:
+        raise ValueError("a Sky has three cloud layers")
+    if len(s.textures.encode("latin-1", "replace")) > MAX_TEXTURE_LIST_BYTES:
+        raise ValueError("sky texture list too long")
+    w.flag(True)
+    w.pstring(s.name)
+    w.flag(True)
+    w.f32(s.visible_distance)
+    w.pstring(s.textures)
+    _write_vec(w, s.fog_color)
+    w.u32(len(s.fog_volumes))
+    w.u8(s.options[0])
+    w.u8(s.options[1])
+    _write_vec(w, s.solid_color)
+    w.u8(s.options[2])
+    w.flag(False)
+    for v in s.fog_volumes:
+        for x in v.values:
+            w.f32(x)
+        w.u8(v.flag)
+    for c in s.clouds:
+        w.pstring(c.texture)
+        w.f32(c.height)
+        w.f32(c.speed)
+    _write_vec(w, s.wind_velocity)
+    w.u32(0)
+    w.flag(False)  # no storm fog
+    for b in (False, False, True, False, False, False, False):
+        w.flag(b)
+    check_write_size(w)
+
+
 # -- TerrainBlock -------------------------------------------------------------------
 
 
@@ -376,6 +463,25 @@ def read_terrain_block_update(r: BitReader, t: TerrainBlockState) -> None:
     r.u32()  # dropped (8)
     t.square_size = r.u32()
     t.repeat = r.u8() != 0
+
+
+def write_terrain_block_update(w: BitWriter, t: TerrainBlockState) -> None:
+    """The whole TerrainBlock (init 1). No vector exists: layout from terrain-512.md section 1.
+
+    The square size is bounded before writing (a real client crashed on 2**31 - 1).
+    """
+    if not MIN_SQUARE_SIZE <= t.square_size <= MAX_SQUARE_SIZE:
+        raise ValueError("terrain square size outside %d..%d" % (MIN_SQUARE_SIZE, MAX_SQUARE_SIZE))
+    w.flag(True)
+    w.pstring(t.name)
+    w.u32(0)
+    w.pstring("")
+    w.pstring("")
+    w.f32(1.0)
+    w.f32(0.01)
+    w.u32(8)
+    w.u32(t.square_size)
+    w.u8(1 if t.repeat else 0)
 
 
 # -- WaterBlock ---------------------------------------------------------------------

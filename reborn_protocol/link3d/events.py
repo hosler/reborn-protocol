@@ -28,8 +28,8 @@ TerrainChunkEvent          int4 x, int4 y, u32 stamp, int10 n, n bytes zlib
 TerrainRequestUpdatesEvent 256 x u32 stamp (index y * 16 + x, 0 = none)
 GhostAlwaysObjectEvent     int12 ghost index, flag, int12 class id,
                            int14 bit length, update
-ConnectionMessageEvent     u32 raw, int3, int11 (46 bits; fields' meaning not
-                           yet known: 3d-engine-dll-interface-and-events note)
+ConnectionMessageEvent     u32 sequence, int3 message, int11 ghost count (46 bits;
+                           message values: the ``MSG_*`` constants below)
 =========================  ==================================================
 
 Modified port of the event handling in ``link.cpp`` of the third-party 3D
@@ -124,13 +124,41 @@ class EventFramingError(DecodeError):
     """The event sections of a data packet could not be framed (the peer should resend the packet)."""
 
 
+#: ``ConnectionMessageEvent`` message values, the stock ghosting handshake as the 4.04r2 client
+#: numbers it (third-party/seihai crates/seihai-ato/src/torque/net/tge.rs, ``message``; the stock
+#: reference numbering of the notes agrees for 0 to 4). The server sends STARTING (with the
+#: always-ghost count) before its always-ghosts and DONE after them; the client answers DONE with
+#: READY_FOR_NORMAL_GHOSTS carrying the same sequence.
+MSG_GHOST_ALWAYS_DONE = 0
+MSG_READY_FOR_NORMAL_GHOSTS = 1
+MSG_END_GHOSTING = 2
+MSG_GHOST_ALWAYS_STARTING = 3
+MSG_SEND_NEXT_DOWNLOAD_REQUEST = 4
+#: Datablock pair (4.04r2 numbering; a later engine renumbers it): not used by the 5.12 client.
+MSG_DATA_BLOCKS_DONE = 5
+MSG_DATA_BLOCKS_DOWNLOAD_DONE = 6
+
+
 @dataclass
 class ConnectionMessageEvent:
-    """Server to client; the wire layout is ``raw32, int3, int11`` (what the fields mean is not documented)."""
+    """``u32 sequence, int3 message, int11 ghost count``; the wire fields keep their old names ``raw``,
+    ``kind`` and ``value``, and ``sequence``, ``message`` and ``ghost_count`` read the same fields."""
 
     raw: int
     kind: int
     value: int
+
+    @property
+    def sequence(self) -> int:
+        return self.raw
+
+    @property
+    def message(self) -> int:
+        return self.kind
+
+    @property
+    def ghost_count(self) -> int:
+        return self.value
 
 
 @dataclass
@@ -313,11 +341,14 @@ def encode_terrain_request(stamps: Optional[Sequence[int]] = None) -> BitWriter:
     return w
 
 
-def encode_connection_message(raw: int, kind: int, value: int) -> BitWriter:
+def encode_connection_message(sequence: int, message: int, ghost_count: int = 0) -> BitWriter:
+    """A ``ConnectionMessageEvent`` payload: u32 sequence, int3 message (``MSG_*``), int11 ghost count."""
+    if not 0 <= message < 8 or not 0 <= ghost_count < 2048:
+        raise ValueError("message is 3 bits and ghost count 11 bits")
     w = BitWriter()
-    w.u32(raw)
-    w.bits(kind, 3)
-    w.bits(value, 11)
+    w.u32(sequence & 0xFFFFFFFF)
+    w.bits(message, 3)
+    w.bits(ghost_count, 11)
     return w
 
 

@@ -140,3 +140,11 @@ camera, terrain chunks, remote commands, text-channel messages, login steps).
 No sockets, threads or clock inside; malformed server input is dropped and
 counted in `Link3D.stats`. Parts are modified ports of third-party code; see
 `NOTICE` and `LICENSES/Apache-2.0.txt`.
+
+The server role (protocol 24) is `ServerLink` (one object per client) with
+`server_handshake` (stateless challenge, connect-request checks, accept and
+reject writers, cheap `prevalidate_oob`), `ghostmgr`, `mission`, `scene`
+(plain dataclasses the host fills) and the `terrain` builder. The same
+conventions hold: `datagram_received(data, now)`, `poll(now)` (at most one
+datagram), `drain_events()`; the client is untrusted and every cap is counted
+in `ServerLink.stats`. Rate limiting by address belongs to the endpoint.

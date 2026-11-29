@@ -29,9 +29,9 @@ from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple, Union
 from . import oob
 from .bigdata import BigDataReassembler, encode_text_message, join_event_lines
 from .bitstream import BitReader, BitWriter, DecodeError
-from .events import (REMOTE_COMMAND, EventFramingError, TERRAIN_CHUNK, TERRAIN_REQUEST, BigDataChunkEvent, BigDataStartEvent, EventSender, GhostAlwaysEvent,
+from .events import (CONNECTION_MESSAGE, MSG_GHOST_ALWAYS_DONE, MSG_READY_FOR_NORMAL_GHOSTS, REMOTE_COMMAND, EventFramingError, TERRAIN_CHUNK, TERRAIN_REQUEST, BigDataChunkEvent, BigDataStartEvent, EventSender, GhostAlwaysEvent,
                      GuaranteedReceiver, ConnectionMessageEvent, NetStringEvent, RemoteCommandEvent, TerrainChunkEvent, UnknownEvent,
-                     encode_remote_command, encode_terrain_request, read_event_list_header,
+                     encode_connection_message, encode_remote_command, encode_terrain_request, read_event_list_header,
                      read_event_payload)
 from .gamesection import read_server_game_section, write_client_game_section
 from .ghosts import GhostChange, GhostTable, read_ghost_section
@@ -88,7 +88,8 @@ class LinkStats:
 class Link3D:
     def __init__(self, account: str, game: str = oob.GAME_STRING, nickname: str = "", password: str = "",
                  *, protocol: int = 24, connect_sequence: int = 0x400,
-                 extra_connect_args: Sequence[str] = (), terrain_stamps: Optional[Sequence[int]] = None) -> None:
+                 extra_connect_args: Sequence[str] = (), terrain_stamps: Optional[Sequence[int]] = None,
+                 answer_connection_messages: bool = True) -> None:
         if protocol not in oob.SUPPORTED_PROTOCOLS:
             raise ValueError("protocol must be 21 or 24")
         self.game = game
@@ -99,6 +100,8 @@ class Link3D:
         self.connect_sequence = connect_sequence & 0xFFFFFFFF
         self._connect_args = (account, nickname) + tuple(extra_connect_args)
         self._terrain_stamps = terrain_stamps
+        self._answer_connection_messages = answer_connection_messages
+        self._answered_done: Deque[int] = deque(maxlen=64)   # sequences already answered
 
         self.state = LinkState.IDLE
         self.stats = LinkStats()
@@ -107,6 +110,7 @@ class Link3D:
         self.ghosts = GhostTable()
         self.control_index = -1
         self.camera_index = -1
+        self._pending_camera = -1
         self.field_of_view = 0
         self.server_time_ms = 0
         self.login_step = 0
@@ -317,16 +321,18 @@ class Link3D:
             r.bits(20)
         if r.flag():  # max rate
             r.bits(20)
-        gs = read_server_game_section(r, self.ghosts)
-        self._apply_game_section(gs)
-        if gs.aborted:
-            raise DecodeError("camera ghost unknown: rest of the packet lost")
-        # The event part is atomic: nothing from it reaches the receiver or the application
-        # unless both lists frame completely, so an unacknowledged packet's resend has no duplicates.
+        # Nothing of the packet reaches the receiver or the application unless the game section and
+        # both event lists parse completely: a game section that cannot be parsed (truncated, or a
+        # camera update for a ghost of another class) is treated like broken event framing, so the
+        # packet stays unacknowledged and the peer's resend has no duplicates.
         try:
+            gs = read_server_game_section(r, self.ghosts)
+            if gs.aborted:
+                raise DecodeError("camera index names a ghost that is not a Camera")
             loose, held = self._read_event_sections(r)
         except DecodeError as e:
             raise EventFramingError(str(e)) from e
+        self._apply_game_section(gs)
         for ev in loose:
             self._deliver(ev)
             if self.state is not LinkState.CONNECTED:
@@ -411,18 +417,42 @@ class Link3D:
                         self._set_step(5)
                         self._set_step(6)
         if gs.camera_index is not None:
-            self.camera_index = gs.camera_index
-            self._emit(CameraSelected(gs.camera_index))
-            if gs.camera_state is not None:
-                g = self.ghosts.get(gs.camera_index)
-                if g is not None:
+            g = self.ghosts.get(gs.camera_index)
+            if g is None:
+                # Not created yet (a server may create ghosts through events later in this packet
+                # or in a later one): remember the index and resolve it when the ghost exists.
+                self._pending_camera = gs.camera_index
+            elif gs.camera_wrong_class:
+                self._pending_camera = -1
+                self.stats.bad_control += 1   # same refusal as a pending index that resolves to a non-Camera
+            else:
+                self._pending_camera = -1
+                self._select_camera(gs.camera_index)
+                if gs.camera_state is not None and not gs.camera_fresh:
                     g.state = gs.camera_state
                     self._emit(GhostUpdated(g.index, g.class_id, g.class_name, g.state))
         if gs.fov is not None:
             self.field_of_view = gs.fov
             self._emit(FieldOfView(gs.fov))
 
+    def _select_camera(self, index: int) -> None:
+        self.camera_index = index
+        self._emit(CameraSelected(index))
+
+    def _resolve_pending_camera(self) -> None:
+        g = self.ghosts.get(self._pending_camera) if self._pending_camera >= 0 else None
+        if g is not None:
+            index, self._pending_camera = self._pending_camera, -1
+            if g.class_name == "Camera":
+                self._select_camera(index)
+            else:
+                self.stats.bad_control += 1
+
     def _emit_changes(self, changes: List[GhostChange]) -> None:
+        self._emit_change_list(changes)
+        self._resolve_pending_camera()
+
+    def _emit_change_list(self, changes: List[GhostChange]) -> None:
         for c in changes:
             if c.kind == "delete":
                 if c.index == self.control_index:
@@ -478,8 +508,18 @@ class Link3D:
                                                        ev.payload, ev.bit_length)])
         elif isinstance(ev, ConnectionMessageEvent):
             self._emit(ConnectionMessage(ev.raw, ev.kind, ev.value))
+            self._answer_connection_message(ev)
         elif isinstance(ev, UnknownEvent):
             self.stats.unknown_events += 1
+
+    def _answer_connection_message(self, ev: ConnectionMessageEvent) -> None:
+        """Stock ghosting handshake: "ghost-always done" is answered with "ready for normal ghosts"
+        carrying the same sequence, once per sequence, and only when the server's class table has the event."""
+        if (not self._answer_connection_messages or ev.message != MSG_GHOST_ALWAYS_DONE
+                or CONNECTION_MESSAGE not in self._event_ids or ev.sequence in self._answered_done):
+            return
+        if self._queue_event(CONNECTION_MESSAGE, encode_connection_message(ev.sequence, MSG_READY_FOR_NORMAL_GHOSTS)):
+            self._answered_done.append(ev.sequence)
 
     def _on_command(self, name: str) -> None:
         # Any other command name is ignored, as the real client does.
@@ -576,6 +616,7 @@ class Link3D:
         if self._pk.in_flight and now - self._last_progress >= PING_S and now - self._last_ping >= PING_S:
             self._last_ping = now
             self._queue_ack(PT_PING)
+            self._last_send = now  # the ping is this instant's datagram: no data packet beside it
         if self._lines:
             text = join_event_lines(self._lines)
             self._lines = []

@@ -96,11 +96,25 @@ class RemoteCommand:
 
 @dataclass
 class ConnectionMessage:
-    """A ``ConnectionMessageEvent`` from the server (``u32, int3, int11``; meaning not yet documented)."""
+    """A ``ConnectionMessageEvent`` from the server: ``raw`` is the u32 sequence, ``kind`` the int3
+    message (``events.MSG_*``) and ``value`` the int11 ghost count. The link answers a "ghost-always
+    done" message by itself (see ``Link3D(answer_connection_messages=...)``)."""
 
     raw: int
     kind: int
     value: int
+
+    @property
+    def sequence(self) -> int:
+        return self.raw
+
+    @property
+    def message(self) -> int:
+        return self.kind
+
+    @property
+    def ghost_count(self) -> int:
+        return self.value
 
 
 @dataclass

@@ -26,10 +26,11 @@ from __future__ import annotations
 
 import zlib
 from dataclasses import dataclass, field
-from typing import List, Optional
+import re
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .bitstream import BitReader, BitWriter, DecodeError
-from .limits import MAX_TERRAIN_INFLATED, TERRAIN_CHUNK_SIZE
+from .limits import MAX_TERRAIN_EVENT_BYTES, MAX_TERRAIN_INFLATED, TERRAIN_CHUNKS, TERRAIN_CHUNK_SIZE
 
 N = TERRAIN_CHUNK_SIZE
 SQUARES = N * N
@@ -201,3 +202,104 @@ def chunk_stamp(plain: bytes) -> int:
 def pack_chunk(chunk: TerrainChunk) -> bytes:
     """Canonical encoding, zlib-compressed (what the cache and a server send)."""
     return zlib.compress(encode_chunk(chunk), 9)
+
+
+# -- server side: settling, stamps, heights.info, the 256-chunk builder -------------------
+
+SETTLE_LIMIT = 16
+#: Squares along one side of the whole terrain (16 x 16 chunks of 16 x 16 squares).
+GRID = TERRAIN_CHUNKS * TERRAIN_CHUNK_SIZE
+MAX_MATERIALS = 31
+MAX_MATERIAL_NAME_BYTES = 64
+_MATERIAL_NAME = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
+
+class TerrainBuildError(ValueError):
+    """The terrain a host supplied cannot be streamed (bad size, bad name, a chunk over the event limit)."""
+
+
+def settle_chunk(chunk: TerrainChunk) -> bytes:
+    """Encode, decode and re-encode until the bytes stop changing; returns the settled inflated bytes.
+
+    Steps over 127 per square are lossy, and a client stamps its own re-encoding of what it
+    decoded, so a server that sends the settled form gets matching stamps back (terrain-512.md).
+    Raises :class:`TerrainBuildError` if no fixed point is reached.
+    """
+    data = encode_chunk(chunk)
+    for _ in range(SETTLE_LIMIT):
+        again = encode_chunk(decode_chunk(data))
+        if again == data:
+            return data
+        data = again
+    raise TerrainBuildError("chunk does not settle")
+
+
+def settled_stamp(settled: bytes) -> int:
+    """The stamp the server sends and the client reports back: crc32 of the settled inflated
+    bytes, inverted (``chunk_stamp``)."""
+    return chunk_stamp(settled)
+
+
+def chunk_fits_event(compressed: bytes) -> bool:
+    """A TerrainChunkEvent carries at most 1023 compressed bytes (int10), and at least one."""
+    return 0 < len(compressed) <= MAX_TERRAIN_EVENT_BYTES
+
+
+def write_heights_info(names: Sequence[str]) -> bytes:
+    """``heights.info``: one material texture name per line (the ``setmaterials`` text uses commas).
+
+    Names are bare file names: letters, digits, ``_ . -`` only, at most 64 bytes, at most 31 of them
+    (a chunk's material ids are 5 bits).
+    """
+    if not names or len(names) > MAX_MATERIALS:
+        raise TerrainBuildError("1 to %d material names required" % MAX_MATERIALS)
+    for n in names:
+        if not _MATERIAL_NAME.match(n) or len(n) > MAX_MATERIAL_NAME_BYTES or n.startswith("."):
+            raise TerrainBuildError("bad material name %r" % (n,))
+    return ("\n".join(names) + "\n").encode("ascii")
+
+
+@dataclass
+class StreamChunk:
+    """One chunk ready to send: compressed settled bytes and the stamp of the settled inflated bytes."""
+
+    x: int
+    y: int
+    data: bytes
+    stamp: int
+
+
+def heightmap_to_chunks(heights: Sequence[Sequence[float]],
+                        materials: Optional[Sequence[Sequence[int]]] = None) -> Dict[Tuple[int, int], StreamChunk]:
+    """Cut a 256 x 256 heightmap (metres, ``heights[y][x]``) into the 256 stream chunks.
+
+    ``materials[y][x]`` are ids 0..30 into ``heights.info`` (default all 0). Heights become wire
+    units (8 per metre, clamped to 16 bits); each chunk is settled, compressed and checked against
+    the event size limit (:class:`TerrainBuildError` if one does not fit).
+    """
+    if len(heights) != GRID or any(len(row) != GRID for row in heights):
+        raise TerrainBuildError("heightmap must be %d x %d" % (GRID, GRID))
+    if materials is not None and (len(materials) != GRID or any(len(row) != GRID for row in materials)):
+        raise TerrainBuildError("material map must be %d x %d" % (GRID, GRID))
+    out: Dict[Tuple[int, int], StreamChunk] = {}
+    n = TERRAIN_CHUNK_SIZE
+    for cy in range(TERRAIN_CHUNKS):
+        for cx in range(TERRAIN_CHUNKS):
+            c = TerrainChunk()
+            for y in range(n):
+                for x in range(n):
+                    h = heights[cy * n + y][cx * n + x]
+                    if h != h:  # NaN
+                        raise TerrainBuildError("NaN height")
+                    c.heights[y * n + x] = max(-32768, min(32767, int(round(h * HEIGHT_UNITS_PER_METRE))))
+                    if materials is not None:
+                        m = int(materials[cy * n + y][cx * n + x])
+                        if not 0 <= m < MAX_MATERIALS:
+                            raise TerrainBuildError("material id out of range")
+                        c.materials[y * n + x] = m
+            settled = settle_chunk(c)
+            z = zlib.compress(settled, 9)
+            if not chunk_fits_event(z):
+                raise TerrainBuildError("chunk (%d, %d) compresses to %d bytes, over the event limit" % (cx, cy, len(z)))
+            out[(cx, cy)] = StreamChunk(cx, cy, z, settled_stamp(settled))
+    return out

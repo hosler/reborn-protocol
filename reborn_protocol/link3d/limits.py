@@ -42,3 +42,34 @@ MAX_OUT_EVENTS = 1024
 MAX_TEXT_LINES = 1024
 #: Remote-command arguments (int5 count on the wire).
 MAX_COMMAND_ARGS = 31
+
+# -- what the server side writes ------------------------------------------------------
+#: Every event or ghost payload the server writes stays under this (int14 bit length; a real
+#: client crashes on a length that wraps).
+MAX_WRITE_BITS = MAX_EVENT_BITS
+#: Hard size of a server datagram (a first ghost entry that would pass it waits for the next packet).
+MAX_SERVER_DATAGRAM_BYTES = 1200
+#: Terrain square size, metres: a real client crashed on 2**31 - 1 (terrain-512.md); 1 to 64 spans up to +-8192.
+MIN_SQUARE_SIZE = 1
+MAX_SQUARE_SIZE = 64
+#: Strings of objects the server writes (bytes).
+MAX_NAME_BYTES = 64
+MAX_SHAPE_BYTES = 128
+MAX_CHAT_BYTES = 200
+MAX_NICKNAME_BYTES = 32
+MAX_TEXTURE_LIST_BYTES = 255
+#: Largest compressed terrain chunk an event can carry (int10).
+MAX_TERRAIN_EVENT_BYTES = 1023
+#: Client to server limits.
+MAX_CLIENT_EVENTS_PER_PACKET = 32
+MAX_CLIENT_TEXT_BYTES = 1 << 16
+MAX_CLIENT_TEXT_INFLATED = 1 << 18
+#: Compression modes accepted in a client's text message: 0 none, 1 zlib. Bzip2 is refused: no
+#: source shows a real client sending it and it inflates ~600x (81 bytes to 50 MB).
+CLIENT_TEXT_COMPRESSION = (0, 1)
+#: Per link: inflated bytes allowed per second (and the burst); one inflate per datagram on top.
+MAX_CLIENT_INFLATE_PER_S = 1 << 19
+MAX_CLIENT_INFLATE_BURST = 1 << 19
+TERRAIN_REQUEST_BITS = 256 * 32
+#: World coordinate limit a client's reported position must stay inside.
+MAX_COORDINATE = 1.0e6

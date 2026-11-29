@@ -57,3 +57,36 @@ reborn_protocol/link3d/ contains modified ports of third-party code and data.
    7cd3e716c245981416d3df75c0114f0c19bfc73c): documentation CC-BY-4.0, code
    Apache-2.0 (its LICENSE and LICENSE-CODE). tests/fixtures/link3d_vectors.json
    reproduces hex vectors from torque/udp-session.md, with attribution here.
+
+4. Small 3D server example (Apache-2.0)
+   Project: Graal_analysis, https://github.com/squirelworks/Graal_analysis
+   (checked out at third-party/Graal_analysis, commit
+   7cd3e716c245981416d3df75c0114f0c19bfc73c). Code licence: Apache-2.0 (its
+   LICENSE-CODE; the full text is in LICENSES/Apache-2.0.txt). The upstream
+   file carries no copyright header; the copyright belongs to the upstream
+   project's contributors.
+   Ported from (Python to Python), with changes:
+     graal3d/examples/g3dmini/g3dmini.py  -> link3d/server_handshake.py (challenge
+                                              digest idea, accept and reject
+                                              writers, class table), link3d/ghostmgr.py
+                                              (slot states, per-packet notes,
+                                              delete/create/update order and byte
+                                              budget), link3d/mission.py (phase 1,
+                                              phase 2 hold with a 15 s cap, control
+                                              object and camera rules, Sky resend),
+                                              link3d/server_link.py (per-client
+                                              packet loop), link3d/scene.py
+                                              (camera facing helper), link3d/objects.py
+                                              (Sun, Sky, TerrainBlock, Camera writers),
+                                              link3d/terrain.py (settle_chunk, chunk
+                                              builder, heights.info).
+   Changes: sans-IO structure (no sockets, clocks or threads); the digest is
+   HMAC-SHA256 over a secret, the peer address and a time bucket, all passed in;
+   every client-supplied read is bounded and a bad datagram is dropped and counted
+   (the original lets a truncated packet raise); caps on events per packet, held
+   events, BigData size and inflate, terrain request size, ghost count, and on the
+   size of everything written; reasons for rejects use the real client's names;
+   free-list, delete and create state transitions are checked against both
+   delivered and lost notifications; the player and camera ghosts, text channel and
+   client-state validation are new. These files are modified versions, not the
+   original.

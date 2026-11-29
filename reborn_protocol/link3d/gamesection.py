@@ -17,7 +17,15 @@ Client to server::
     flag -> own update (GameObject sections; a Camera adds flag mode, flag follow)
     flag -> int8 field of view
 
-An unresolvable camera index loses the rest of the packet (``aborted``).
+Camera data is parsed against the existing ghost's state when there is one: the
+GameObject reader's section 7 (movement data) is read only while the state has a
+movement object. A camera index naming a ghost that does not exist yet is parsed
+on a fresh state (``camera_fresh``), which reads the same bits unless the real
+ghost later turns out to carry a movement object; the index is kept and resolved
+once the ghost exists. A camera index naming an existing ghost that is not a
+Camera is refused (``camera_wrong_class``, counted by the link, never selected),
+and when camera data follows it cannot be parsed (``aborted``): the packet is
+treated like broken event framing.
 
 Modified port of ``readServerGameSection``/``writeClientGameSection`` of the
 third-party 3D engine reproduction (Apache-2.0, see NOTICE at the repository
@@ -26,7 +34,7 @@ root; upstream file: third-party/graal-client-repro/common/cpp/graal3dengine/src
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 from .bitstream import BitReader, BitWriter
 from .ghosts import GhostTable
@@ -50,6 +58,10 @@ class ServerGameSection:
     camera_state: Optional[CameraState] = None
     fov: Optional[int] = None
     aborted: bool = False
+    #: The camera ghost was not known when the section was read; ``camera_state`` (if any) was parsed on a fresh state.
+    camera_fresh: bool = False
+    #: The camera index names an existing ghost that is not a Camera.
+    camera_wrong_class: bool = False
 
 
 def read_server_game_section(r: BitReader, table: GhostTable) -> ServerGameSection:
@@ -69,12 +81,14 @@ def read_server_game_section(r: BitReader, table: GhostTable) -> ServerGameSecti
             out.control = ControlUpdate(server_time, index, name, obj, sections)
     if r.flag():
         out.camera_index = r.bits(12)
+        ghost = table.get(out.camera_index)
+        out.camera_fresh = ghost is None
+        out.camera_wrong_class = ghost is not None and ghost.class_name != "Camera"
         if r.flag():
-            ghost = table.get(out.camera_index)
-            if ghost is None or ghost.class_name != "Camera":
+            if out.camera_wrong_class:
                 out.aborted = True
                 return out
-            cam = ghost.state.copy()
+            cam = CameraState() if ghost is None else ghost.state.copy()
             read_camera_update(r, cam)
             out.camera_state = cam
     if r.flag():
@@ -127,3 +141,24 @@ def read_client_game_section(r: BitReader, own: GameObjectState, camera_control:
                     r.bits(12)
     fov = r.bits(8) if r.flag() else None
     return ClientGameSection(first_person, position, index, sections, fov)
+
+
+def write_server_game_section(w: BitWriter, control: Optional[Tuple[int, int]] = None,
+                              camera_index: Optional[int] = None, fov: Optional[int] = None) -> None:
+    """The server's game section, as the recorded server packets write it.
+
+    ``control`` is ``(server time ms, ghost index)`` of the control object, sent once: the
+    section flag is always 1 and the control flag says whether an (empty, 13 flags) GameObject
+    update follows. The camera is named by index with no camera data. ``fov`` is degrees.
+    """
+    w.flag(True)
+    if w.flag(control is not None):
+        assert control is not None
+        w.u32(control[0] & 0xFFFFFFFF)
+        w.bits(control[1], 12)
+        write_game_object_update(w, GameObjectState(), 0)
+    if w.flag(camera_index is not None):
+        w.bits(camera_index or 0, 12)
+        w.flag(False)
+    if w.flag(fov is not None):
+        w.bits(fov or 0, 8)
