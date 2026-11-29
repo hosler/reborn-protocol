@@ -43,6 +43,7 @@ from .link_events import (CameraSelected, Connected, ConnectionMessage, ControlO
                           TerrainChunkReceived, TextChannelMessage)
 from .objects import GameObjectState, Vec3, section_bit
 from .scene import clean_axis_angle
+from . import textproto
 from .packets import PT_ACK, PT_DATA, PT_PING, PacketState, SentPacket, read_header, write_header
 from .terrain import decode_compressed_chunk
 
@@ -334,6 +335,20 @@ class Link3D:
         """Queue one line of the client's ``events`` text message (sent on the next poll)."""
         if line and len(self._lines) < MAX_TEXT_LINES:
             self._lines.append(line)
+
+    def send_client_line(self, line: "textproto.ClientLine") -> bool:
+        """Queue one typed ``events`` line (see :mod:`.textproto`). False when it cannot be sent."""
+        try:
+            text = textproto.format_client_line(line)
+        except textproto.TextProtoError:
+            return False
+        self.send_text_line(text)
+        return True
+
+    @staticmethod
+    def parse_text_message(event: Any) -> "Union[textproto.ServerMessage, textproto.Refusal]":
+        """Typed reading of a :class:`TextChannelMessage` the server sent."""
+        return textproto.parse_server_message(event)
 
     # -- receive path ---------------------------------------------------------
 

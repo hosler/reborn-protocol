@@ -48,6 +48,7 @@ from .objects import (CameraState, GameObjectState, SkyState, SunState, TerrainB
                       full_game_object_mask, section_bit, write_camera_update, write_game_object_update,
                       write_sky_update, write_sun_update, write_terrain_block_update)
 from .packets import PT_ACK, PT_DATA, PT_PING, PacketState, SentPacket, read_header, write_header
+from . import textproto
 from .scene import (FLAG_PLAYER, CompiledTerrain, Scene, SceneObject, clean_text, clean_vec, facing, finite,
                     PreparedObject, object_state, prepare_object, validate_scene)
 from .server_handshake import EVENT_CLASSES, EVENT_IDS, OBJECT_IDS, accept_packet
@@ -437,6 +438,15 @@ class ServerLink:
         for name, payload in events:
             self._sender.queue(name, payload)
         return True
+
+    def send_message(self, msg: "textproto.WireText") -> bool:
+        """Send a :class:`textproto.WireText` built by one of its ``build_*`` helpers."""
+        return self.send_text(msg.s1, msg.s2, msg.s3, msg.data)
+
+    @staticmethod
+    def parse_text_message(event: Any) -> "Union[textproto.ParsedLines, textproto.Refusal]":
+        """Typed reading of a :class:`TextReceived` a client sent (``events`` only)."""
+        return textproto.parse_client_message(event)
 
     def send_remote_command(self, name: str, *args: Union[str, int, None]) -> bool:
         try:
