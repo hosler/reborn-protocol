@@ -54,6 +54,14 @@ logger = logging.getLogger(__name__)
 #: sentinel returned by hosts for "builtin not handled here"
 NOT_HANDLED = object()
 
+#: GS2VM._run_switch results: carry on; run the instruction at ip normally; the budget refused it.
+_SW_DONE, _SW_PLAIN, _SW_REFUSED = 0, 1, 2
+
+#: The opcodes the instruction loop runs itself (they may suspend a coroutine); every other one
+#: goes straight to its handler.
+_OP_SLEEP, _OP_WAITFOR, _OP_CALL = int(Op.OP_SLEEP), int(Op.OP_WAITFOR), int(Op.OP_CALL)
+_LOOP_OPS = frozenset((_OP_SLEEP, _OP_WAITFOR, _OP_CALL))
+
 
 class Preempted(float):
     """What a coroutine-mode event yields when a preempting :class:`ExecutionBudget` runs out:
@@ -89,6 +97,14 @@ class ExecutionBudget:
     it stopped when the host resumes it, under the budget active then. A synchronous frame
     (a cross-VM ``call``, which cannot yield) runs on past the budget by at most ``grace_ops``
     instructions and ``grace_seconds``, then ends as above (``hard_exhausted``).
+
+    Speed: after a successful ``charge()`` the budget takes as credit the number of further
+    single charges that could change nothing but counters on any budget of the chain (no
+    exhaustion, no clock read; :meth:`quota`), and hands them out by decrementing one number.
+    What was used is billed to the chain before any counter is read or changed, so counters,
+    clock reads and the instruction where the budget runs out are exactly those of charging one
+    instruction at a time: there is no overshoot. tests/test_gs2_budget_credit.py checks this
+    against the original algorithm.
     """
 
     #: Instructions between two reads of the clock.
@@ -98,27 +114,90 @@ class ExecutionBudget:
                  clock: Callable[[], float] = time.monotonic,
                  parent: Optional["ExecutionBudget"] = None, *, preempt: bool = False,
                  grace_ops: int = 0, grace_seconds: float = 0.0) -> None:
-        self.ops_left = int(ops)
+        self._ops_left = int(ops)
         self.clock = clock
-        self.deadline: Optional[float] = None if seconds is None else clock() + float(seconds)
+        self._deadline: Optional[float] = None if seconds is None else clock() + float(seconds)
         self.parent = parent
         self.preempt = bool(preempt)
         self.grace_ops = int(grace_ops)
         self.grace_seconds = float(grace_seconds)
-        self.used = 0
+        self._used = 0
         self.overrun = 0
-        self.exhausted = False
+        self._exhausted = False
         self.hard_exhausted = False
         self._until_check = self.CHECK_EVERY
+        # Credit: after a successful charge(), the number of further instructions that would
+        # change nothing but counters on this budget and its parents (quota: no exhaustion, no
+        # clock read). charge() hands them out by decrementing _credit alone; the instructions
+        # used are billed to every budget of the chain (_settle) before anything reads or
+        # changes a counter of any of them, so every counter and every decision is what charging
+        # one instruction at a time gives.
+        self._credit = 0
+        self._credit_size = 0
+        self._credit_chain: List["ExecutionBudget"] = []
+        self._holder: Optional["ExecutionBudget"] = None   # whose credit covers this one
+
+    # The counters, as charged so far (outstanding credit refunded first).
+    @property
+    def used(self) -> int:
+        self._settle()
+        return self._used
+
+    @used.setter
+    def used(self, value: int) -> None:
+        self._settle()
+        self._used = value
+
+    @property
+    def ops_left(self) -> int:
+        self._settle()
+        return self._ops_left
+
+    @ops_left.setter
+    def ops_left(self, value: int) -> None:
+        self._settle()
+        self._ops_left = value
+
+    @property
+    def deadline(self) -> Optional[float]:
+        return self._deadline
+
+    @deadline.setter
+    def deadline(self, value: Optional[float]) -> None:
+        self._settle()
+        self._deadline = value
+
+    @property
+    def exhausted(self) -> bool:
+        return self._exhausted
+
+    @exhausted.setter
+    def exhausted(self, value: bool) -> None:
+        self._settle()
+        self._exhausted = value
 
     def charge(self, n: int = 1) -> bool:
         """Bill ``n`` instructions. False once this budget (or a parent) is used up."""
-        if self.exhausted:
+        credit = self._credit
+        if credit and type(n) is int and n == 1:
+            self._credit = credit - 1
+            return True
+        if not self._charge(n):
+            return False
+        if type(self) is ExecutionBudget:
+            self._take_credit()
+        return True
+
+    def _charge(self, n: int) -> bool:
+        holder = self._holder
+        if holder is not None:
+            holder._refund()
+        if self._exhausted:
             self._charge_overrun(n)
             return False
-        self.used += n
-        self.ops_left -= n
-        if self.ops_left < 0:
+        self._used += n
+        self._ops_left -= n
+        if self._ops_left < 0:
             self._exhaust()
             return False
         self._until_check -= n
@@ -128,13 +207,16 @@ class ExecutionBudget:
                 self._exhaust()
                 return False
         parent = self.parent
-        if parent is not None and not parent.charge(n):
-            self._exhaust()
-            return False
+        if parent is not None:
+            ok = parent._charge(n) if type(parent) is ExecutionBudget else parent.charge(n)
+            if not ok:
+                self._exhaust()
+                return False
         return True
 
     def _exhaust(self) -> None:
-        self.exhausted = True
+        self._settle()
+        self._exhausted = True
         if not self.preempt:
             self.hard_exhausted = True
 
@@ -152,13 +234,78 @@ class ExecutionBudget:
                     and self.clock() >= self.deadline + self.grace_seconds):
                 self.hard_exhausted = True
 
+    def _settle(self) -> None:
+        """Bill the credit used so far that covers this budget, and end that credit."""
+        holder = self._holder
+        if holder is not None:
+            holder._refund()
+
+    def _refund(self) -> None:
+        """End this budget's credit: bill what was used of it to the whole chain, as that many
+        single charges would have (none of them read a clock or exhausted anything; on a level
+        without a deadline, _until_check wraps the way charge() resets it)."""
+        used = self._credit_size - self._credit
+        chain = self._credit_chain
+        self._credit = self._credit_size = 0
+        self._credit_chain = []
+        for budget in chain:
+            if used:
+                budget._used += used
+                budget._ops_left -= used
+                until = budget._until_check
+                if used < until:
+                    budget._until_check = until - used
+                else:
+                    every = budget.CHECK_EVERY
+                    budget._until_check = every - (used - until) % every
+            if budget._holder is self:
+                budget._holder = None
+
+    def _take_credit(self) -> None:
+        quota = self.quota()
+        if quota <= 0:
+            return
+        chain = []
+        budget: Optional[ExecutionBudget] = self
+        while budget is not None:
+            budget._holder = self
+            chain.append(budget)
+            budget = budget.parent
+        self._credit = self._credit_size = quota
+        self._credit_chain = chain
+
+    def quota(self) -> int:
+        """How many more instructions ``charge(1)`` would accept, one at a time, before anything
+        but the counters changes: no exhaustion and no clock read, on this budget or a parent.
+
+        That many is what a successful charge() takes as credit. 0 for an exhausted budget, and
+        when any budget in the chain is a subclass (its own ``charge`` must see every
+        instruction)."""
+        quota = -1
+        budget: Optional[ExecutionBudget] = self
+        while budget is not None:
+            if type(budget) is not ExecutionBudget or budget._exhausted:
+                return 0
+            holder = budget._holder
+            if holder is not None:
+                holder._refund()
+            room = budget._ops_left
+            if budget.deadline is not None and budget._until_check - 1 < room:
+                # the instruction that brings _until_check to 0 reads the clock; without a
+                # deadline that point only resets the counter
+                room = budget._until_check - 1
+            if quota < 0 or room < quota:
+                quota = room
+            budget = budget.parent
+        return quota if quota > 0 else 0
+
     def expired(self) -> bool:
         """Used up, or past the deadline now (reads the clock)."""
-        if not self.exhausted and self.deadline is not None and self.clock() >= self.deadline:
+        if not self._exhausted and self.deadline is not None and self.clock() >= self.deadline:
             self._exhaust()
-        if not self.exhausted and self.parent is not None and self.parent.expired():
+        if not self._exhausted and self.parent is not None and self.parent.expired():
             self._exhaust()
-        return self.exhausted
+        return self._exhausted
 
     @contextmanager
     def active(self) -> Iterator["ExecutionBudget"]:
@@ -586,6 +733,11 @@ class GS2VM:
         self._ops_used = 0
         self._errors = 0
         self._dispatch = self._build_dispatch()
+        # Switch-case table (see _switch_table), built on first run for this instruction list.
+        # Per-instruction tables (_code_tables), built on first run for this instruction list.
+        self._fuse_key: Optional[Tuple[Any, int]] = None
+        self._code: List[Tuple[Instruction, int, Optional[Callable]]] = []
+        self._steps: List[Any] = []
 
     # ------------------------------------------------------------- publics
 
@@ -748,21 +900,67 @@ class GS2VM:
         frame = _Frame(start_idx, args)
         instrs = self.instructions
         n = len(instrs)
-        dispatch = self._dispatch
         cls = type(self)
         # The optional shared budget (ExecutionBudget); None unless a host activated one. It is
         # read again after every suspension: a coroutine resumes under the budget of the pass
         # that resumes it.
         budget = _ACTIVE_BUDGET.get()
+        # Per instruction: (instr, opnum, handler) and the step kind -- None (one instruction),
+        # a pure-prefix length (_pure_table) or a switch case group (_switch_table).
+        code, steps = self._code_tables()
 
         while 0 <= frame.ip < n:
-            if self._ops_used >= self.max_ops:
-                self._log_once(("budget", self.name),
-                               "GS2 %s: instruction budget exhausted (%d)",
-                               self.name, self.max_ops)
-                return None
-            self._ops_used += 1
-            if budget is not None and not budget.charge():
+            ip = frame.ip
+            step = steps[ip]
+            refused = False
+            if step is None or (type(step) is int and not (
+                    self.max_ops - self._ops_used > step and (
+                        budget is None
+                        or (type(budget) is ExecutionBudget and budget._credit > step)))):
+                # One instruction: the max_ops cap, then the budget (charge()'s credit fast
+                # path inlined, ExecutionBudget.charge).
+                if self._ops_used >= self.max_ops:
+                    self._log_once(("budget", self.name),
+                                   "GS2 %s: instruction budget exhausted (%d)",
+                                   self.name, self.max_ops)
+                    return None
+                self._ops_used += 1
+                if budget is not None:
+                    if type(budget) is ExecutionBudget and budget._credit:
+                        budget._credit -= 1
+                    else:
+                        refused = not budget.charge()
+            elif type(step) is int:
+                # A pure prefix and the instruction after it, counted together (it all fits
+                # under max_ops and the credit, tested above; see _pure_table); the prefix
+                # runs here, the last one below as usual.
+                self._ops_used += step + 1
+                if budget is not None:
+                    budget._credit -= step + 1
+                seen = cls.ops_seen
+                for i in range(ip, ip + step):
+                    pinstr, op, handler = code[i]
+                    seen[op] = seen.get(op, 0) + 1
+                    handler(frame, pinstr)
+                ip += step
+                frame.ip = ip
+            else:
+                state = self._run_switch(frame, step, budget)
+                if state == _SW_DONE:
+                    continue
+                ip = frame.ip
+                if state == _SW_REFUSED:
+                    refused = True
+                else:
+                    if self._ops_used >= self.max_ops:
+                        self._log_once(("budget", self.name),
+                                       "GS2 %s: instruction budget exhausted (%d)",
+                                       self.name, self.max_ops)
+                        return None
+                    self._ops_used += 1
+                    if budget is not None:
+                        refused = not budget.charge()
+            if refused:
                 if coro_mode and budget.preempt:
                     # Suspend here; the instruction at frame.ip has not run yet.
                     yield Preempted()
@@ -773,13 +971,12 @@ class GS2VM:
                                    "GS2 %s: shared execution budget exhausted", self.name)
                     return None
 
-            instr = instrs[frame.ip]
-            frame.ip += 1
-            opnum = instr.opnum
+            instr, opnum, handler = code[ip]
+            frame.ip = ip + 1
 
-            cls.ops_seen[opnum] = cls.ops_seen.get(opnum, 0) + 1
+            seen = cls.ops_seen
+            seen[opnum] = seen.get(opnum, 0) + 1
 
-            handler = dispatch.get(opnum)
             if handler is None:
                 cls.ops_skipped[opnum] = cls.ops_skipped.get(opnum, 0) + 1
                 self._log_once(("op", opnum),
@@ -788,14 +985,16 @@ class GS2VM:
                 continue
 
             try:
-                if opnum == Op.OP_SLEEP and coro_mode:
+                if opnum not in _LOOP_OPS:
+                    result = handler(frame, instr)
+                elif opnum == _OP_SLEEP and coro_mode:
                     secs = gs2_to_num(self.deref(frame.stack.pop(), frame)) if frame.stack else 0.0
                     if secs > 0:
                         yield float(secs)
                         self._ops_used = 0
                         budget = _ACTIVE_BUDGET.get()
                     result = None
-                elif opnum == Op.OP_WAITFOR:
+                elif opnum == _OP_WAITFOR:
                     previous = getattr(self, "_call_coro_mode", False)
                     self._call_coro_mode = coro_mode
                     try:
@@ -810,7 +1009,7 @@ class GS2VM:
                         value = value.result()
                     frame.stack.append(value)
                     result = None
-                elif opnum == Op.OP_CALL:
+                elif opnum == _OP_CALL:
                     target = frame.stack.pop() if frame.stack else None
                     call_args = [self.deref(a, frame) for a in self._pop_args(frame)]
                     value = yield from self._gcall_target(
@@ -839,10 +1038,350 @@ class GS2VM:
 
         return None
 
+    # ------------------------------------------------------- switch cases
+
+    #: A compiled ``switch`` is one group per case (GS2CompilerVisitor's switch emitter; the
+    #: official compiler emits the same shape):
+    #: ``OP_COPY_LAST_OP; OP_TYPE_NUMBER k | OP_TYPE_STRING k; OP_EQ; OP_SET_INDEX_TRUE target``.
+    _CASE_OPS = (int(Op.OP_COPY_LAST_OP), int(Op.OP_TYPE_NUMBER), int(Op.OP_TYPE_STRING),
+                 int(Op.OP_EQ), int(Op.OP_SET_INDEX_TRUE))
+    _CASE_HANDLERS = ("_op_copy_last_op", "_op_type_number", "_op_type_string", "_op_eq",
+                      "_op_set_index_true")
+
+    def _code_tables(self) -> Tuple[List[Tuple[Instruction, int, Optional[Callable]]],
+                                    List[Any]]:
+        """Per instruction of the current list: (instr, opnum, handler or None), and its step
+        kind: None, a pure-prefix length (_pure_table) or a switch case group (_switch_table).
+        Built once per list (a list replaced or grown after the first run is rebuilt)."""
+        instrs = self.instructions
+        key = self._fuse_key
+        if key is None or key[0] is not instrs or key[1] != len(instrs):
+            dispatch = self._dispatch
+            fuse = self._switch_table(instrs)
+            pure = self._pure_table(instrs, fuse)
+            steps: List[Any] = [None] * len(instrs)
+            for i in range(len(instrs)):
+                if fuse is not None and fuse[i] is not None:
+                    steps[i] = fuse[i]
+                elif pure is not None and pure[i]:
+                    steps[i] = pure[i]
+            self._code = [(ins, ins.opnum, dispatch.get(ins.opnum)) for ins in instrs]
+            self._steps = steps
+            self._fuse_key = (instrs, len(instrs))
+        return self._code, self._steps
+
+    #: Opcodes whose (GS2VM) handlers only push a constant, a scope object or a register, drop or
+    #: shuffle the stack top, store a register, or do nothing: they run no host code, read no
+    #: variable, never jump and never raise (given the operand checks in _pure_table).
+    _PURE_OPS = {
+        int(Op.OP_TYPE_NUMBER): "_op_type_number", int(Op.OP_TYPE_STRING): "_op_type_string",
+        int(Op.OP_TYPE_VAR): "_op_type_var", int(Op.OP_TYPE_ARRAY): "_op_type_array",
+        int(Op.OP_TYPE_TRUE): "_op_type_true", int(Op.OP_TYPE_FALSE): "_op_type_false",
+        int(Op.OP_TYPE_NULL): "_op_type_null", int(Op.OP_PI): "_op_pi",
+        int(Op.OP_TEMP): "_op_temp", int(Op.OP_THISO): "_op_thiso",
+        int(Op.OP_REG_LOAD): "_op_reg_load", int(Op.OP_REG_STORE): "_op_reg_store",
+        int(Op.OP_CONV_TO_PROPERTY): "_op_conv_to_property",
+        int(Op.OP_COPY_LAST_OP): "_op_copy_last_op", int(Op.OP_SWAP_LAST_OPS): "_op_swap_last_ops",
+        int(Op.OP_INDEX_DEC): "_op_index_dec", int(Op.OP_JMP): "_op_jmp",
+        int(Op.OP_CMD_CALL): "_op_cmd_call", int(Op.OP_INLINE_NEW): "_op_inline_new",
+    }
+    #: Pure opcodes that read their operand, and what it must be for the handler not to raise.
+    _PURE_OPERAND = {
+        int(Op.OP_TYPE_NUMBER): (int, float), int(Op.OP_TYPE_STRING): (int,),
+        int(Op.OP_TYPE_VAR): (int,), int(Op.OP_REG_LOAD): (int,), int(Op.OP_REG_STORE): (int,),
+    }
+    #: Longest pure prefix taken in one step.
+    _PURE_MAX = 32
+
+    def _pure_table(self, instrs: List[Instruction],
+                    fuse: Optional[List[Any]]) -> Optional[List[int]]:
+        """Per instruction index: how many pure instructions (_PURE_OPS) start there and are
+        followed by the instruction that ends the step (0: none). The loop runs such a prefix
+        and its following instruction as one step: it counts all of them first (they all fit
+        under max_ops and the budget's credit, or it runs one at a time), then runs the pure
+        ones, then the last one through the ordinary dispatch. The pure ones cannot observe
+        the early count, and the last one sees exactly the counts it would have. A switch case
+        group start (fuse entry) is never part of a prefix."""
+        cls = type(self)
+        pure_ops = {op for op, h in self._PURE_OPS.items()
+                    if getattr(cls, h) is getattr(GS2VM, h)}
+        n = len(instrs)
+
+        def pure(i: int) -> bool:
+            ins = instrs[i]
+            if ins.opnum not in pure_ops or (fuse is not None and fuse[i] is not None):
+                return False
+            kinds = self._PURE_OPERAND.get(ins.opnum)
+            if kinds is None:
+                return True
+            return ins.operand is not None and type(ins.operand.value) in kinds
+
+        table = [0] * n
+        run = 0                      # pure instructions from i on, through the end of the run
+        any_prefix = False
+        for i in range(n - 1, -1, -1):
+            run = run + 1 if pure(i) else 0
+            # i..i+run-1 are pure; the step ends at i+run when that exists and is no switch
+            # group start, else at the last pure one.
+            if run:
+                end = i + run
+                prefix = run if end < n and (fuse is None or fuse[end] is None) else run - 1
+                prefix = min(prefix, self._PURE_MAX)
+                table[i] = prefix
+                any_prefix = any_prefix or prefix > 0
+        return table if any_prefix else None
+
+    def _switch_table(self, instrs: List[Instruction]) -> Optional[List[Any]]:
+        """Per instruction index: None, or (run, i) when a run of switch-case groups has its
+        i-th group starting there. A run is (first index, per group: the number, or None and
+        the string index, and the jump target). None when the script has no case groups, or
+        when a subclass overrides one of the four handlers (it must see every instruction)."""
+        cls = type(self)
+        if any(getattr(cls, h) is not getattr(GS2VM, h) for h in self._CASE_HANDLERS):
+            return None
+        copy_op, num_op, str_op, eq_op, sit_op = self._CASE_OPS
+        n = len(instrs)
+
+        def group(i: int) -> bool:
+            if i + 3 >= n:
+                return False
+            a, b, c, d = instrs[i], instrs[i + 1], instrs[i + 2], instrs[i + 3]
+            if not (a.opnum == copy_op and b.opnum in (num_op, str_op) and b.operand is not None
+                    and c.opnum == eq_op and d.opnum == sit_op and d.operand is not None):
+                return False
+            # Only the operand types the compiler emits are fused (the decoder lets any opcode
+            # carry any operand record); any other group runs opcode by opcode, as 3b9bada did.
+            target = d.operand.value
+            if type(target) is not int or not 0 <= target < n:
+                return False
+            kind = b.operand.value
+            if b.opnum == str_op:
+                return type(kind) is int
+            if type(kind) is int:
+                try:
+                    float(kind)
+                except OverflowError:
+                    return False
+                return True
+            return type(kind) is float and math.isfinite(kind)
+
+        table: Optional[List[Any]] = None
+        i = 0
+        while i < n:
+            if not group(i):
+                i += 1
+                continue
+            start = i
+            numbers: List[Optional[float]] = []
+            strings: List[int] = []
+            targets: List[int] = []
+            while group(i):
+                operand = instrs[i + 1].operand
+                if instrs[i + 1].opnum == num_op:
+                    numbers.append(float(operand.value))
+                    strings.append(-1)
+                else:
+                    numbers.append(None)
+                    strings.append(operand.value)
+                targets.append(instrs[i + 3].operand.value)
+                i += 4
+            run = (start, tuple(numbers), tuple(strings), tuple(targets))
+            if table is None:
+                table = [None] * n
+            for k in range(len(numbers)):
+                table[start + 4 * k] = (run, k)
+        return table
+
+    def _run_switch(self, frame: "_Frame", case: Tuple[Any, int],
+                    budget: Optional[ExecutionBudget]) -> int:
+        """Run switch-case groups from ``case`` on, with the same effects the instruction loop
+        has running them one opcode at a time.
+
+        Taken only when the tested value cannot change from case to case and reading it runs no
+        host code: a plain number or string, or a member or cell of a plain GS2Object or array
+        (otherwise _SW_PLAIN, and the loop runs every opcode). Every instruction still counts:
+        ``_ops_used``, the budget and ``ops_seen`` advance by four per group. Instructions under
+        ``max_ops`` that the budget's credit covers are billed in bulk; any other one (where the
+        budget would read its clock or refuse) is billed alone through ``charge()``, at the same
+        instruction as the loop would. Where the loop would stop (``max_ops`` reached, the budget
+        refusing), the stack and ``frame.ip`` are left exactly as after the instructions before
+        that one, and the return value tells the loop what to do next:
+
+        _SW_DONE     carry on at frame.ip;
+        _SW_PLAIN    run the instruction at frame.ip the ordinary way (nothing counted for it);
+        _SW_REFUSED  the instruction at frame.ip was counted and the budget refused it: take the
+                     loop's refusal branch without charging again.
+        """
+        stack = frame.stack
+        if not stack:
+            return _SW_PLAIN
+        top = stack[-1]
+        kind = type(top)
+        try:
+            if kind is LValue:
+                obj = top.obj
+                if isinstance(obj, GS2Object):
+                    if type(obj) is not GS2Object:
+                        return _SW_PLAIN
+                    value = obj.get(top.key)
+                else:
+                    value = None
+            elif kind is ElemRef:
+                value = top.get()
+            elif kind is float or kind is str or top is None:
+                value = top
+            else:
+                return _SW_PLAIN
+        except Exception:
+            return _SW_PLAIN              # the ordinary path meets (and counts) the same error
+        vkind = type(value)
+        if not (vkind is float or vkind is str or value is None or vkind is bool):
+            return _SW_PLAIN              # a value the fused comparison is not known to handle
+        run, group = case
+        start, numbers, string_idx, targets = run
+        groups = len(numbers)
+        if vkind is float:
+            vnum: Optional[float] = value
+        elif vkind is str:
+            vnum = strtofloat(value)
+        else:
+            vnum = None
+        strings = self.strings
+        eps = SCRIPT_EPSILON
+        room = self.max_ops - self._ops_used
+        # Instructions that change nothing but counters: under max_ops alone without a budget;
+        # with one, its credit (already billed, see ExecutionBudget.charge); a subclass of the
+        # budget sees every instruction through its own charge().
+        if budget is None:
+            quiet = room
+        elif type(budget) is ExecutionBudget:
+            quiet = budget._credit
+        else:
+            quiet = 0
+        pending = 0                       # instructions run but not yet billed
+        groups_num = groups_str = 0       # whole groups run, by their pushing opcode
+
+        while group < groups:
+            k = numbers[group]
+            try:
+                if k is not None:
+                    if vnum is not None:
+                        # gs2_compare(value, k) == 0 for a number or a string against a number:
+                        # compareNumberValues with its 1e-4 tolerance (values._numcmp).
+                        match = not (k > vnum + eps) and not (vnum > k + eps)
+                    else:
+                        match = gs2_compare(value, k) == 0
+                else:
+                    idx = string_idx[group]
+                    k = strings[idx] if 0 <= idx < len(strings) else ""
+                    match = gs2_compare(value, k) == 0
+            except Exception:
+                # Not what the fused step knows: hand the rest to the ordinary path from this
+                # group's first opcode, with the groups before it done and counted.
+                self._ops_used += pending
+                if budget is not None and pending:
+                    budget._credit -= pending
+                self._switch_end(frame, None, None, False, 4, start + 4 * group - 4,
+                                 groups_num, groups_str)
+                return _SW_PLAIN
+            if numbers[group] is not None:
+                groups_num += 1
+            else:
+                groups_str += 1
+            if quiet >= 4 and room >= 4:
+                quiet -= 4
+                room -= 4
+                pending += 4
+            else:
+                # An event falls inside this group: the instruction where it does is billed
+                # alone, at its place.
+                j = 0
+                while j < 4:
+                    if quiet > 0 and room > 0:
+                        take = min(quiet, room, 4 - j)
+                        quiet -= take
+                        room -= take
+                        pending += take
+                        j += take
+                        continue
+                    self._ops_used += pending
+                    if pending and budget is not None:
+                        budget._credit -= pending
+                    pending = 0
+                    if room <= 0:             # max_ops: the loop checks it first, and stops
+                        self._switch_end(frame, top, k, match, j, start + 4 * group,
+                                         groups_num, groups_str)
+                        return _SW_PLAIN
+                    self._ops_used += 1
+                    room -= 1
+                    if not budget.charge():   # type: ignore[union-attr]  (room > 0: a budget event)
+                        self._switch_end(frame, top, k, match, j, start + 4 * group,
+                                         groups_num, groups_str)
+                        return _SW_REFUSED
+                    j += 1
+                    quiet = budget._credit if type(budget) is ExecutionBudget else 0
+            if match:
+                break
+            group += 1
+        self._ops_used += pending
+        if budget is not None and pending:
+            budget._credit -= pending
+        self._switch_end(frame, None, None, False, 4,
+                         targets[group] - 4 if group < groups else start + 4 * groups - 4,
+                         groups_num, groups_str)
+        return _SW_DONE
+
+    def _switch_end(self, frame: "_Frame", top: Any, k: Any, match: bool, j: int, ip: int,
+                    groups_num: int, groups_str: int) -> None:
+        """Finish a _run_switch step: ops_seen for the groups started (the last one only up to
+        instruction ``j``), the stack after the first ``j`` instructions of an unfinished group,
+        and ``frame.ip = ip + j``.
+
+        ops_seen (coverage statistics only) is brought up to date here, at the end of the step:
+        the one code that can run inside a step is the budget's clock callback."""
+        copy_op, num_op, str_op, eq_op, sit_op = self._CASE_OPS
+        seen = type(self).ops_seen
+        whole = groups_num + groups_str
+        # the last group started is unfinished when j < 4: its type opcode is known from k
+        if j < 4:
+            if type(k) is float:
+                groups_num -= 1
+            else:
+                groups_str -= 1
+            last_type = num_op if type(k) is float else str_op
+        whole = groups_num + groups_str
+        if whole:
+            seen[copy_op] = seen.get(copy_op, 0) + whole
+            if groups_num:
+                seen[num_op] = seen.get(num_op, 0) + groups_num
+            if groups_str:
+                seen[str_op] = seen.get(str_op, 0) + groups_str
+            seen[eq_op] = seen.get(eq_op, 0) + whole
+            seen[sit_op] = seen.get(sit_op, 0) + whole
+        if j < 4:
+            stack = frame.stack
+            if j >= 1:
+                seen[copy_op] = seen.get(copy_op, 0) + 1
+                stack.append(top)             # OP_COPY_LAST_OP
+            if j >= 2:
+                seen[last_type] = seen.get(last_type, 0) + 1
+                stack.append(k)               # OP_TYPE_NUMBER / OP_TYPE_STRING
+            if j == 3:
+                seen[eq_op] = seen.get(eq_op, 0) + 1
+                stack.pop()
+                stack.pop()
+                stack.append(match)           # OP_EQ's result
+        frame.ip = ip + j
+
     # -------------------------------------------------------------- helpers
 
     def deref(self, v: Any, frame: "_Frame") -> Any:
         """Resolve VarRef/LValue to a concrete value."""
+        kind = type(v)
+        if kind is float or kind is str:
+            return v
+        if kind is LValue or kind is ElemRef:
+            return v.get()
         if isinstance(v, VarRef):
             return self._lookup(v.name, frame)
         if isinstance(v, LValue):
@@ -1155,7 +1694,9 @@ class GS2VM:
         # and that bytecode (which pygserver serves us) only works if the
         # array survives. Everything scalar takes the faithful path, so
         # `if ("word")` still sees strtofloat's -1.0.
-        if isinstance(v, (list, GS2Object)):
+        if type(v) is float:
+            frame.stack.append(v)
+        elif isinstance(v, (list, GS2Object)):
             frame.stack.append(v)
         else:
             frame.stack.append(gs2_to_num(v))
@@ -1232,9 +1773,18 @@ before. has() is only the cheap gate. _ScriptFnRef.get() checks again
         return bool(frame.with_stack) and base is self._current_this(frame)
 
     def _op_member_access(self, frame, instr):
-        namev = frame.stack.pop() if frame.stack else None
-        base_entry = frame.stack.pop() if frame.stack else None
+        stack = frame.stack
+        namev = stack.pop() if stack else None
+        base_entry = stack.pop() if stack else None
         name = namev.name if isinstance(namev, VarRef) else to_str(self.deref(namev, frame))
+        if type(base_entry) is GS2Object and not self.joined:
+            # The common shape (`temp.x`, a plain object's member): the general path below
+            # with its tests inlined. _is_script_fn_slot is false unless the name is an unset
+            # member AND one of this script's functions.
+            key = name.lower()
+            if key in base_entry._members or key not in self.functions:
+                stack.append(LValue(base_entry, name))
+                return
         base = (self.deref(base_entry, frame)
                 if isinstance(base_entry, (VarRef, LValue)) else base_entry)
         if isinstance(base, GS2Object) and self._is_script_fn_slot(base, name, frame):

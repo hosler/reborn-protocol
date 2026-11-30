@@ -138,6 +138,15 @@ def floor_script_index(value: Any) -> int:
     compiled code does for -inf / below -2**31. Used by OP_FOREACH
     (:3550-3562) and every integer format conversion
     (src/TScriptMachine_FormatParameters.cpp:7-14)."""
+    if type(value) is float:
+        adjusted = value + SCRIPT_EPSILON
+        if -2147483648.0 < adjusted < 2147483648.0:
+            # In range, so the cast cannot saturate and the decrement cannot wrap: the same
+            # result as the general path below, without its conversions.
+            result = int(adjusted)
+            if adjusted < 0.0 and adjusted != result:
+                result -= 1
+            return result
     adjusted = gs2_to_num(value) + SCRIPT_EPSILON
     result = to_int32(adjusted)
     if adjusted < 0.0 and adjusted != float(result):
@@ -196,6 +205,14 @@ _STRTOD_RE = re.compile(
 _HEX_RE = re.compile(r"[0-9a-fA-F]+")
 
 
+#: strtofloat results by string: plain ``str`` keys of at most _STRTOFLOAT_KEY_MAX characters,
+#: at most _STRTOFLOAT_CACHE_MAX entries (emptied when full), so well under 1 MB whatever a
+#: script feeds it. Scripts convert the same short tokens (numbers held as strings) again and again.
+_STRTOFLOAT_CACHE: Dict[str, float] = {}
+_STRTOFLOAT_CACHE_MAX = 4096
+_STRTOFLOAT_KEY_MAX = 32
+
+
 def strtofloat(s: str) -> float:
     """The machine's ONE string->number rule, `strtofloat`
     (src/TInitStatics.cpp:4335-4386): the compare() string rows and
@@ -221,6 +238,18 @@ def strtofloat(s: str) -> float:
     returns strtod's untouched double in xmm0 (asm/TInitStatics/
     _Z10strtofloatRK7TString.s_decomped), so there is no f32 demotion here.
     """
+    if type(s) is str and len(s) <= _STRTOFLOAT_KEY_MAX:
+        value = _STRTOFLOAT_CACHE.get(s)
+        if value is None:
+            value = _strtofloat(s)
+            if len(_STRTOFLOAT_CACHE) >= _STRTOFLOAT_CACHE_MAX:
+                _STRTOFLOAT_CACHE.clear()
+            _STRTOFLOAT_CACHE[s] = value
+        return value
+    return _strtofloat(s)
+
+
+def _strtofloat(s: str) -> float:
     if not s:
         return 0.0
     if s == "true":
@@ -253,6 +282,12 @@ def gs2_to_num(v: Any) -> float:
     This is deliberately not gs1.to_num (leading-prefix regex, arrays ->
     length): GS2 call sites must use this one.
     """
+    if type(v) is float:            # the common cases first; float(v) would be v itself
+        return v
+    if v is True:
+        return 1.0
+    if v is False:
+        return 0.0
     if v is None or v is GS2_NULL:
         return 0.0
     if isinstance(v, bool):
@@ -383,9 +418,14 @@ class ElemRef(LValue):
     __slots__ = ("arr", "idx")
 
     def __init__(self, arr: list, idx: int):
-        super().__init__(None, f"[{idx}]")
+        self.obj = None
         self.arr = arr
         self.idx = idx
+
+    @property
+    def key(self) -> str:  # type: ignore[override]
+        """``"[idx]"``, the member name a method call on an element sees (built on demand)."""
+        return f"[{self.idx}]"
 
     def get(self) -> Any:
         if 0 <= self.idx < len(self.arr):
@@ -622,6 +662,18 @@ does not read as zero -- where the reference's Null row would say equal
     semantics. Every other array row follows the object rules, so an array is
     never equal to null and never equal to a number.
     """
+    ta, tb = type(a), type(b)
+    if tb is float:
+        # The common rows, ahead of the general table (same results): number/number and
+        # string/number, compareNumberValues inlined.
+        if ta is float:
+            if b > a + SCRIPT_EPSILON:
+                return -1
+            return 1 if a > b + SCRIPT_EPSILON else 0
+        if ta is str:
+            return _numcmp(strtofloat(a), b)
+    elif tb is str and ta is float:
+        return -_numcmp(strtofloat(b), a)
     a, b = resolve(a), resolve(b)
     ka, kb = _kind(a), _kind(b)
     if ka == _OBJECT and kb == _OBJECT:
