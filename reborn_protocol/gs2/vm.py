@@ -30,7 +30,10 @@ import logging
 import math
 import random as _random
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from ..gs1.csv import gs1_csv_split
 from .container import GS2Container, parse_container
@@ -50,6 +53,130 @@ logger = logging.getLogger(__name__)
 
 #: sentinel returned by hosts for "builtin not handled here"
 NOT_HANDLED = object()
+
+
+class Preempted(float):
+    """What a coroutine-mode event yields when a preempting :class:`ExecutionBudget` runs out:
+    a zero-length wait (a float, so a host that schedules sleeps resumes it on its next pass). A
+    host tells it from a script's own ``sleep`` with ``isinstance``."""
+
+    def __new__(cls) -> "Preempted":
+        return float.__new__(cls, 0.0)
+
+    def __repr__(self) -> str:
+        return "Preempted()"
+
+
+class ExecutionBudget:
+    """An optional instruction and wall-clock budget shared by every VM that runs while it is
+    active (see :meth:`active`). Off by default: with no active budget the VM keeps its own
+    per-event ``max_ops`` cap and nothing else changes.
+
+    A host that runs untrusted scripts inside a frame loop activates one budget for a whole
+    script pass, so the pass costs at most ``ops`` instructions and ends by ``seconds`` of
+    ``clock`` time, however many VMs it runs and however they call each other: a cross-VM
+    call executes under the caller's active budget, and a callee's own counters (which reset
+    per call) do not reset it. A child budget (``parent=``) charges its parent too, so a host
+    can give one event a slice of the pass.
+
+    When the budget runs out, the event that is executing ends the way an over-``max_ops``
+    event ends (the call returns null); every later instruction under the same budget ends
+    its event at once. ``charge(n)`` lets a host bill work done outside the instruction loop
+    (copying a large list, say) to the same budget.
+
+    ``preempt=True`` changes what running out means. An event running as a coroutine (a host's
+    ``iter_call``) is suspended instead of ended: it yields :class:`Preempted` and goes on where
+    it stopped when the host resumes it, under the budget active then. A synchronous frame
+    (a cross-VM ``call``, which cannot yield) runs on past the budget by at most ``grace_ops``
+    instructions and ``grace_seconds``, then ends as above (``hard_exhausted``).
+    """
+
+    #: Instructions between two reads of the clock.
+    CHECK_EVERY = 64
+
+    def __init__(self, ops: int, seconds: Optional[float] = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 parent: Optional["ExecutionBudget"] = None, *, preempt: bool = False,
+                 grace_ops: int = 0, grace_seconds: float = 0.0) -> None:
+        self.ops_left = int(ops)
+        self.clock = clock
+        self.deadline: Optional[float] = None if seconds is None else clock() + float(seconds)
+        self.parent = parent
+        self.preempt = bool(preempt)
+        self.grace_ops = int(grace_ops)
+        self.grace_seconds = float(grace_seconds)
+        self.used = 0
+        self.overrun = 0
+        self.exhausted = False
+        self.hard_exhausted = False
+        self._until_check = self.CHECK_EVERY
+
+    def charge(self, n: int = 1) -> bool:
+        """Bill ``n`` instructions. False once this budget (or a parent) is used up."""
+        if self.exhausted:
+            self._charge_overrun(n)
+            return False
+        self.used += n
+        self.ops_left -= n
+        if self.ops_left < 0:
+            self._exhaust()
+            return False
+        self._until_check -= n
+        if self._until_check <= 0:
+            self._until_check = self.CHECK_EVERY
+            if self.deadline is not None and self.clock() >= self.deadline:
+                self._exhaust()
+                return False
+        parent = self.parent
+        if parent is not None and not parent.charge(n):
+            self._exhaust()
+            return False
+        return True
+
+    def _exhaust(self) -> None:
+        self.exhausted = True
+        if not self.preempt:
+            self.hard_exhausted = True
+
+    def _charge_overrun(self, n: int) -> None:
+        if self.hard_exhausted:
+            return
+        self.overrun += n
+        if self.overrun > self.grace_ops:
+            self.hard_exhausted = True
+            return
+        self._until_check -= n
+        if self._until_check <= 0:
+            self._until_check = self.CHECK_EVERY
+            if (self.deadline is not None
+                    and self.clock() >= self.deadline + self.grace_seconds):
+                self.hard_exhausted = True
+
+    def expired(self) -> bool:
+        """Used up, or past the deadline now (reads the clock)."""
+        if not self.exhausted and self.deadline is not None and self.clock() >= self.deadline:
+            self._exhaust()
+        if not self.exhausted and self.parent is not None and self.parent.expired():
+            self._exhaust()
+        return self.exhausted
+
+    @contextmanager
+    def active(self) -> Iterator["ExecutionBudget"]:
+        """Make this the budget every VM charges inside the ``with`` block (this thread only)."""
+        token = _ACTIVE_BUDGET.set(self)
+        try:
+            yield self
+        finally:
+            _ACTIVE_BUDGET.reset(token)
+
+
+_ACTIVE_BUDGET: ContextVar[Optional[ExecutionBudget]] = ContextVar(
+    "reborn_gs2_execution_budget", default=None)
+
+
+def active_budget() -> Optional[ExecutionBudget]:
+    """The :class:`ExecutionBudget` active in this context, or None (the default)."""
+    return _ACTIVE_BUDGET.get()
 
 
 
@@ -623,6 +750,10 @@ class GS2VM:
         n = len(instrs)
         dispatch = self._dispatch
         cls = type(self)
+        # The optional shared budget (ExecutionBudget); None unless a host activated one. It is
+        # read again after every suspension: a coroutine resumes under the budget of the pass
+        # that resumes it.
+        budget = _ACTIVE_BUDGET.get()
 
         while 0 <= frame.ip < n:
             if self._ops_used >= self.max_ops:
@@ -631,6 +762,16 @@ class GS2VM:
                                self.name, self.max_ops)
                 return None
             self._ops_used += 1
+            if budget is not None and not budget.charge():
+                if coro_mode and budget.preempt:
+                    # Suspend here; the instruction at frame.ip has not run yet.
+                    yield Preempted()
+                    budget = _ACTIVE_BUDGET.get()
+                    continue
+                if budget.hard_exhausted:
+                    self._log_once(("shared-budget", self.name),
+                                   "GS2 %s: shared execution budget exhausted", self.name)
+                    return None
 
             instr = instrs[frame.ip]
             frame.ip += 1
@@ -652,6 +793,7 @@ class GS2VM:
                     if secs > 0:
                         yield float(secs)
                         self._ops_used = 0
+                        budget = _ACTIVE_BUDGET.get()
                     result = None
                 elif opnum == Op.OP_WAITFOR:
                     previous = getattr(self, "_call_coro_mode", False)
@@ -664,6 +806,7 @@ class GS2VM:
                     if coro_mode and isinstance(value, VMCoroutineWait):
                         yield value
                         self._ops_used = 0
+                        budget = _ACTIVE_BUDGET.get()
                         value = value.result()
                     frame.stack.append(value)
                     result = None
@@ -672,9 +815,11 @@ class GS2VM:
                     call_args = [self.deref(a, frame) for a in self._pop_args(frame)]
                     value = yield from self._gcall_target(
                         target, call_args, frame, coro_mode)
-                    if coro_mode and isinstance(value, VMCoroutineWait):
-                        yield value
-                        value = value.result()
+                    if coro_mode:
+                        if isinstance(value, VMCoroutineWait):
+                            yield value
+                            value = value.result()
+                        budget = _ACTIVE_BUDGET.get()
                     frame.stack.append(value)
                     result = None
                 else:

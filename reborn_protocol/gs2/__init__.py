@@ -20,7 +20,7 @@ from .values import (
 )
 from .vm import (
     GS2VM, GS2Host, GS2ScriptFunction, GS2VarString, NOT_HANDLED,
-    VMCoroutineWait, array_index, printf_format,
+    VMCoroutineWait, array_index, printf_format, ExecutionBudget, Preempted, active_budget,
 )
 
 __all__ = [
@@ -31,5 +31,5 @@ __all__ = [
     "to_bool", "gs2_eq", "gs2_to_num", "gs2_truthy", "strtofloat", "resolve",
     "casefold", "copy_value",
     "GS2VM", "GS2Host", "GS2ScriptFunction", "GS2VarString", "NOT_HANDLED",
-    "VMCoroutineWait", "array_index", "printf_format",
+    "VMCoroutineWait", "array_index", "printf_format", "ExecutionBudget", "Preempted", "active_budget",
 ]
