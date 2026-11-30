@@ -17,7 +17,7 @@ import math
 from dataclasses import dataclass, field, replace
 from typing import List, Tuple
 
-from .bitstream import BitReader, BitWriter, DecodeError
+from .bitstream import BitReader, BitWriter, DecodeError, f32_from_bits, f32_to_bits
 from .limits import (MAX_MOVEMENT_LIST, MAX_SKY_FOG_VOLUMES, MAX_SQUARE_SIZE, MAX_TEXTURE_LIST_BYTES, MAX_WRITE_BITS,
                      MIN_SQUARE_SIZE)
 
@@ -545,6 +545,81 @@ def read_water_block_update(r: BitReader, wb: WaterBlockState) -> None:
     wb.specular_color = tuple(r.u8() / 255.0 for _ in range(4))  # type: ignore[assignment]
     wb.specular_power = r.f32()
     wb.ignore_terrain = r.u8() != 0
+
+
+#: Bounds the water writer holds its input to (the reader accepts anything; a real client's limits are unknown).
+MAX_WATER_FLOAT = 1.0e4
+MAX_WATER_LIQUID_TYPE = 255
+
+
+def f32_round(x: float) -> float:
+    """``x`` as the nearest 32-bit float (what a write-then-read gives back)."""
+    return f32_from_bits(f32_to_bits(x))
+
+
+def write_water_block_update(w: BitWriter, wb: WaterBlockState) -> None:
+    """The whole WaterBlock (name flag 1), the exact mirror of :func:`read_water_block_update`.
+
+    EVIDENCE CLASS: static read only. The layout is the reader above, itself a port of the
+    third-party engine reproduction (terrain-512.md section 199-217 of the notes) with "a thin
+    lab check" and no hex vector. A real 5.12 client has never been shown these bytes: the only
+    thing proven is that our own reader decodes what this writes, every field, bit for bit
+    (``tests/test_link3d_server_water.py``). Treat the layout as unconfirmed until a real
+    client draws a pond from it.
+
+    The state must be canonical (see :func:`~.scene.water_state`): floats already 32-bit, the
+    rotation a unit quaternion whose ``w`` is the one the reader recomputes, specular colour
+    channels multiples of 1/255. A non-canonical state is refused with ``ValueError`` rather than
+    written lossily, so the round trip is exact by construction.
+    """
+    if len(wb.textures) != 5 or len(wb.submerge_textures) != 2 or len(wb.shading) != 12 \
+            or len(wb.specular_color) != 4:
+        raise ValueError("a water block has 5 textures, 2 submerge textures, 12 shading floats, 4 colour channels")
+    if not 0 <= wb.liquid_type <= MAX_WATER_LIQUID_TYPE:
+        raise ValueError("water liquid type outside 0..%d" % MAX_WATER_LIQUID_TYPE)
+    floats = (*wb.position, *wb.rotation[:3], *wb.scale, wb.density, wb.viscosity, wb.wave_magnitude, wb.opacity,
+              wb.env_map_intensity, *wb.shading, wb.specular_power)
+    for x in floats:
+        if not math.isfinite(x) or abs(x) > 1.0e6 or f32_round(x) != x:
+            raise ValueError("a water float is non-finite, out of range or not a 32-bit value")
+    x, y, z, qw = wb.rotation
+    ww = 1.0 - x * x - y * y - z * z
+    expect = math.sqrt(ww) if ww > 0 else 0.0
+    if abs(qw) != expect:
+        raise ValueError("water rotation is not canonical (w must be sqrt(1-x^2-y^2-z^2) up to sign)")
+    channels = []
+    for c in wb.specular_color:
+        k = round(c * 255.0)
+        if not 0 <= k <= 255 or k / 255.0 != c:
+            raise ValueError("water specular colour channels must be multiples of 1/255 in 0..1")
+        channels.append(k)
+    for t in (*wb.textures, *wb.submerge_textures, wb.name):
+        if len(t.encode("latin-1", "replace")) > MAX_TEXTURE_LIST_BYTES:
+            raise ValueError("a water string is too long")
+    w.flag(True)
+    w.pstring(wb.name)
+    _write_vec(w, wb.position)
+    w.f32(x)
+    w.f32(y)
+    w.f32(z)
+    w.flag(qw < 0)
+    _write_vec(w, wb.scale)
+    for t in wb.textures:
+        w.pstring(t)
+    for t in wb.submerge_textures:
+        w.pstring(t)
+    w.u32(wb.liquid_type)
+    for v in (wb.density, wb.viscosity, wb.wave_magnitude, wb.opacity, wb.env_map_intensity):
+        w.f32(v)
+    w.u8(1 if wb.remove_wet_edges else 0)
+    w.u8(1 if wb.use_depth_mask else 0)
+    for v in wb.shading:
+        w.f32(v)
+    for k in channels:
+        w.u8(k)
+    w.f32(wb.specular_power)
+    w.u8(1 if wb.ignore_terrain else 0)
+    check_write_size(w)
 
 
 #: Object classes this module decodes, by the name the connect accept gives.

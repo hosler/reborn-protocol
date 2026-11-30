@@ -46,11 +46,11 @@ from .limits import (CLIENT_TEXT_COMPRESSION, MAX_CLIENT_EVENTS_PER_PACKET, MAX_
 from .mission import PHASE1_ACK, PHASE2_ACK, Control, MissionServer, Phase
 from .objects import (CameraState, GameObjectState, SkyState, SunState, TerrainBlockState, Vec3,
                       full_game_object_mask, section_bit, write_camera_update, write_game_object_update,
-                      write_sky_update, write_sun_update, write_terrain_block_update)
+                      write_sky_update, write_sun_update, write_terrain_block_update, write_water_block_update)
 from .packets import PT_ACK, PT_DATA, PT_PING, PacketState, SentPacket, read_header, write_header
 from . import textproto
 from .scene import (FLAG_PLAYER, CompiledTerrain, Scene, SceneObject, clean_text, clean_vec, facing, finite,
-                    PreparedObject, object_state, prepare_object, validate_scene)
+                    PreparedObject, WaterSpec, object_state, prepare_object, validate_scene, validate_water, water_state)
 from .server_handshake import EVENT_CLASSES, EVENT_IDS, OBJECT_IDS, accept_packet
 
 # Timing, seconds.
@@ -260,6 +260,7 @@ class ServerLink:
         self._camera_ghost: Optional[_CameraGhost] = None
         self._sun_ghost: Optional[_WholeGhost] = None
         self._sky_ghost: Optional[_WholeGhost] = None
+        self._waters: Dict[Hashable, _WholeGhost] = {}
         self._terrain_todo: Deque[Tuple[int, int]] = deque()
         self._terrain_seqs: Set[int] = set()
         self._terrain_requests = 0
@@ -327,6 +328,7 @@ class ServerLink:
                 raise ValueError("the terrain of a live link cannot change")
             self._scene = scene
             self._sync_sun_sky(scene)
+            self._sync_waters(scene.waters)
             keep = {o.key for o in scene.objects}
             for key in [k for k in self._objects if k not in keep]:
                 self.remove_object(key)
@@ -352,8 +354,54 @@ class ServerLink:
         self._camera_ghost = _CameraGhost(object_state(cam))
         self._ghosts.add(("camera",), self._camera_ghost)
         self._sync_sun_sky(scene)
+        self._sync_waters(scene.waters)
         for o in scene.objects:
             self.upsert_object(o)
+
+    # -- water (our own client only; the layout is unconfirmed, see write_water_block_update) ----
+
+    def _sync_waters(self, specs: List[WaterSpec]) -> None:
+        keep = {k.key for k in specs}
+        for key in [k for k in self._waters if k not in keep]:
+            self.remove_water(key)
+        for k in specs:
+            self.upsert_water(k)
+
+    def upsert_water(self, spec: WaterSpec) -> bool:
+        """Add a water block, or resend it when its state changed. False when refused (ghost table
+        full; counted in :attr:`ghost_refusals`). Raises ``ValueError`` for a malformed spec, before
+        anything changes. A block whose writer fails later is counted in ``write_errors`` of the
+        ghost manager and dropped, never raised from :meth:`poll`."""
+        validate_water(spec)
+        st = water_state(spec)
+        g = self._waters.get(spec.key)
+        if g is None:
+            g = _WholeGhost("WaterBlock", st, write_water_block_update)
+            if self._ghosts.add(("water", spec.key), g) is None:
+                return False
+            self._waters[spec.key] = g
+            return True
+        if g.state != st:
+            g.state = st
+            self._ghosts.mark(("water", spec.key), 1)
+        return True
+
+    def remove_water(self, key: Hashable) -> None:
+        if self._waters.pop(key, None) is not None:
+            self._ghosts.remove(("water", key))
+
+    def water_created(self, key: Hashable) -> bool:
+        """The client acknowledged the create of this water block."""
+        return self._ghosts.is_created(("water", key))
+
+    @property
+    def water_count(self) -> int:
+        return len(self._waters)
+
+    @property
+    def ghost_write_errors(self) -> int:
+        """Ghost payloads whose writer raised (dropped, counted)."""
+        return self._ghosts.write_errors
 
     def _sync_sun_sky(self, scene: Scene) -> None:
         if scene.sun is not None:
@@ -777,6 +825,8 @@ class ServerLink:
             self._terrain_todo.popleft()
             self._terrain_seqs.add(ev.seq)
         m = self._mission
+        # Phase 2 waits for the TerrainBlock, Sun, Sky and WaterBlock creates to be acknowledged (design
+        # section 1 and the phase-2 hold note; the water create is held like the others, 15 s cap).
         needed = self._terrain is not None
         answered = self._terrain_requested and not self._terrain_todo and not self._terrain_seqs
         cmd = m.next_command(now, scene_ready=self._scene is not None,
