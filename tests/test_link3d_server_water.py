@@ -202,3 +202,49 @@ def test_set_scene_syncs_the_water_list():
         abs(g.state.opacity - 0.2) < 1e-6 for g in _client_waters(lb).values()))
     ops = sorted(round(g.state.opacity, 3) for g in _client_waters(lb).values())
     assert ops == [0.2, 0.6]
+
+
+def _force_one_failed_write(lb, ghost):
+    """Make the next write of `ghost` raise once, then behave."""
+    real = ghost.write
+    state = {"raised": False}
+
+    def write(w, mask):
+        if not state["raised"]:
+            state["raised"] = True
+            raise RuntimeError("writer bug")
+        real(w, mask)
+    ghost.write = write
+    return state
+
+
+def test_a_water_the_ghost_manager_dropped_is_new_again_and_not_counted():
+    lb = Loopback(0.0, 0.0, 0.0, 1, scene=_water_scene(rich()))
+    lb.run(120.0, until=lambda: lb.client.login_step == 6 and lb.client.control_index >= 0
+           and len(_client_waters(lb)) == 1)
+    spec = dataclasses.replace(rich(), key="late", name="Late")
+    assert lb.server.upsert_water(spec) is True
+    state = _force_one_failed_write(lb, lb.server._waters["late"])
+    lb.run(5.0, until=lambda: state["raised"])
+    assert state["raised"] and lb.server.ghost_write_errors == 1
+    # the create was dropped: the count says so, and the same key is added again
+    assert lb.server.water_count == 1
+    assert lb.server.upsert_water(spec) is True
+    assert lb.server.water_count == 2
+    lb.run(60.0, until=lambda: len(_client_waters(lb)) == 2)
+    assert len(_client_waters(lb)) == 2
+
+
+def test_an_object_the_ghost_manager_dropped_is_added_again():
+    from reborn_protocol.link3d.scene import SceneObject
+    lb = Loopback(0.0, 0.0, 0.0, 1, scene=_water_scene())
+    lb.run(120.0, until=lambda: lb.client.login_step == 6 and lb.client.control_index >= 0)
+    obj = SceneObject("late-crate", name="Late", shape="crate.dts", position=(1.0, 2.0, 3.0))
+    assert lb.server.upsert_object(obj) is True
+    state = _force_one_failed_write(lb, lb.server._objects["late-crate"])
+    lb.run(5.0, until=lambda: state["raised"])
+    assert state["raised"]
+    assert lb.server.upsert_object(obj) is True
+    assert "late-crate" in lb.server._objects
+    lb.run(60.0, until=lambda: lb.server._ghosts.is_created(("obj", "late-crate")))
+    assert lb.server._ghosts.is_created(("obj", "late-crate"))

@@ -375,6 +375,10 @@ class ServerLink:
         validate_water(spec)
         st = water_state(spec)
         g = self._waters.get(spec.key)
+        if g is not None and self._ghosts.index_of(("water", spec.key)) is None:
+            # The ghost manager dropped it (its writer raised, or the entry was oversize): new again.
+            del self._waters[spec.key]
+            g = None
         if g is None:
             g = _WholeGhost("WaterBlock", st, write_water_block_update)
             if self._ghosts.add(("water", spec.key), g) is None:
@@ -396,6 +400,9 @@ class ServerLink:
 
     @property
     def water_count(self) -> int:
+        """The water blocks actually ghosted (one the ghost manager dropped is not counted)."""
+        for key in [k for k in self._waters if self._ghosts.index_of(("water", k)) is None]:
+            del self._waters[key]
         return len(self._waters)
 
     @property
@@ -439,6 +446,10 @@ class ServerLink:
         host sending one object to many links validates and cleans it once. False when refused."""
         key, state = prepared.key, prepared.state
         g = self._objects.get(key)
+        if g is not None and self._ghosts.index_of(("obj", key)) is None:
+            # The ghost manager dropped it (its writer raised, or the entry was oversize): new again.
+            del self._objects[key]
+            g = None
         if g is None:
             g = _ObjectGhost(state)
             if self._ghosts.add(("obj", key), g) is None:
