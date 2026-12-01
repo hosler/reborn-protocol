@@ -36,7 +36,7 @@ from .events import (CONNECTION_MESSAGE, MSG_GHOST_ALWAYS_DONE, MSG_READY_FOR_NO
                      read_event_payload)
 from .gamesection import read_server_game_section, write_client_game_section
 from .ghosts import GhostChange, GhostTable, read_ghost_section
-from .limits import (MAX_CHAT_BYTES, MAX_NICKNAME_BYTES, MAX_COORDINATE, MAX_DATAGRAM_BYTES, MAX_IN_FLIGHT, MAX_PENDING_EVENTS, MAX_TERRAIN_EVENTS_PER_PACKET,
+from .limits import (MAX_CHAT_BYTES, MAX_FIELD_OF_VIEW, MIN_FIELD_OF_VIEW, MAX_NICKNAME_BYTES, MAX_COORDINATE, MAX_DATAGRAM_BYTES, MAX_IN_FLIGHT, MAX_PENDING_EVENTS, MAX_TERRAIN_EVENTS_PER_PACKET,
                      MAX_TEXT_LINES, MAX_UNDECODABLE_RUN)
 from .link_events import (CameraSelected, Connected, ConnectionMessage, ControlObject, Disconnected, FieldOfView, GhostCreated,
                           GhostDeleted, GhostUpdated, LinkEvent, LoginStep, Rejected, RemoteCommand,
@@ -54,6 +54,8 @@ SILENCE_TIMEOUT_S = 30.0
 KEEPALIVE_S = 1.0
 PING_S = 4.6
 MIN_DATA_INTERVAL_S = 0.032
+#: ``_own_pending`` key of the field of view: not a GameObject section, above every section bit.
+_FOV_KEY = 1 << 40
 #: Rate the client asks for in its first data packet: 32 ms, 450 bytes.
 RATE_DELAY_MS = 32
 PACKET_BYTES = 450
@@ -168,6 +170,8 @@ class Link3D:
         self._own_pending: Dict[int, int] = {}
         self._own_gen = 0
         self._own_written: Dict[int, int] = {}
+        #: The field of view to report (whole degrees; None: never set) and its pending key above.
+        self._fov: Optional[int] = None
         self._own_position: Vec3 = (0.0, 0.0, 0.0)
         self._started = self._last_resend = 0.0
         self._last_heard = self._last_send = self._last_progress = self._last_ping = 0.0
@@ -228,6 +232,20 @@ class Link3D:
     def _control_ghost(self, class_name: str) -> Any:
         g = self.ghosts.get(self.control_index) if self.control_index >= 0 else None
         return g if g is not None and g.class_name == class_name else None
+
+    def set_field_of_view(self, value: float) -> bool:
+        """The field of view the client renders with, in degrees. It is rounded to a whole number,
+        clamped to 1..179 and sent in the game section (link-spec 2.5 step 5) until a packet carrying
+        it is acknowledged; an unchanged value sends nothing again, a changed one replaces a pending
+        one, and a control object change sends it once more. False (nothing changes) for anything
+        but a finite number. The stock client sends none; a server that wants it reads it."""
+        if not _is_number(value):
+            return False
+        fov = max(MIN_FIELD_OF_VIEW, min(MAX_FIELD_OF_VIEW, int(round(value))))
+        if fov != self._fov:
+            self._fov = fov
+            self._mark_own(_FOV_KEY)
+        return True
 
     def _mark_own(self, section: int) -> None:
         self._own_gen += 1
@@ -546,6 +564,8 @@ class Link3D:
                 if self.control_index != cu.index:
                     self.control_index = cu.index
                     self._own_pending.clear()
+                    if self._fov is not None:
+                        self._mark_own(_FOV_KEY)
                     self._send_own_state = cu.class_name == "GameObject"
                     self._send_camera_state = cu.class_name == "Camera"
                     self._emit(ControlObject(cu.index, cu.server_time_ms, cu.class_name))
@@ -731,7 +751,7 @@ class Link3D:
     def _write_game_section(self, w: BitWriter) -> None:
         g = self.ghosts.get(self.control_index) if self.control_index >= 0 else None
         if g is None or g.class_name not in ("GameObject", "Camera"):
-            write_client_game_section(w, self._own_position, None, None, 0)
+            write_client_game_section(w, self._own_position, None, None, 0, fov=self._take_fov())
             return
         camera = g.class_name == "Camera"
         obj: GameObjectState = (g.state.object if camera else g.state).copy()
@@ -752,7 +772,11 @@ class Link3D:
             self._send_own_state = False
             self._dirty_transform = False
         write_client_game_section(w, g.state.object.position if camera else g.state.position, g.index, obj,
-                                  sections, camera_control=camera)
+                                  sections, camera_control=camera, fov=self._take_fov())
+
+    def _take_fov(self) -> Optional[int]:
+        """The field of view for the packet being written while one is unacknowledged, else None."""
+        return self._fov if self._take_pending(_FOV_KEY) else None
 
     def _take_pending(self, allowed: int) -> int:
         """The pending own sections among ``allowed``, recorded as carried by the packet being written."""

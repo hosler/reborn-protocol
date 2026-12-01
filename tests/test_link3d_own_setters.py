@@ -214,3 +214,92 @@ def test_set_camera_transform_hostile_values():
     lb.run(10, until=lambda: any(isinstance(e, ClientCameraUpdate) for e in lb.server_events))
     u = [e for e in lb.server_events if isinstance(e, ClientCameraUpdate)][0]
     assert u.position == (MAX_COORDINATE, 0.0, 0.0) and abs(u.angle) <= 1e3 and lb.server.stats.bad_position == 0
+
+
+# -- field of view ------------------------------------------------------------------------------
+
+def _fov_of(raw, camera=False):
+    cg, _ = _read(raw, camera)
+    return cg.fov
+
+
+def _fovs(lb, start):
+    """The field of view (or None) of each data packet the client sent from index ``start`` of the c2s log."""
+    out = []
+    for d in lb.c2s.log[start:]:
+        if d[:1] and d[0] & 1:
+            try:
+                out.append(_fov_of(d))
+            except Exception:
+                continue
+    return out
+
+
+def test_set_field_of_view_is_validated_rounded_and_clamped():
+    link = _own_link()
+    for bad in (None, "90", float("nan"), float("inf"), True, [90], b"9"):
+        assert link.set_field_of_view(bad) is False
+    assert link._fov is None
+    for given, wire in ((90, 90), (89.6, 90), (0, 1), (-5, 1), (1e9, 179), (180, 179), (179, 179), (1, 1)):
+        link2 = _own_link()
+        assert link2.set_field_of_view(given) is True
+        out = link2.poll(1.1)
+        assert len(out) == 1 and _fov_of(out[0]) == wire
+
+
+def test_without_a_field_of_view_the_game_section_bytes_are_unchanged():
+    """No value set: the flag is 0, as it always was (the recorded vectors keep passing in test_link3d_vectors)."""
+    a, b = _own_link(), _own_link()
+    a.set_chat("hi")
+    b.set_chat("hi")
+    b.set_field_of_view(70)
+    b._fov = None                                       # set, then forgotten: the same bytes as never set
+    b._own_pending.pop(1 << 40, None)
+    out_a, out_b = a.poll(1.1), b.poll(1.1)
+    assert len(out_a) == 1 and out_a == out_b and _fov_of(out_a[0]) is None
+
+
+def test_field_of_view_round_trips_through_the_server_link_and_stops_when_acknowledged():
+    lb = Loopback(seed=12)
+    _connected(lb)
+    assert lb.server.client_field_of_view == 0
+    mark = len(lb.c2s.log)
+    assert lb.client.set_field_of_view(75.4)
+    lb.run(10, until=lambda: lb.server.client_field_of_view == 75)
+    assert lb.server.client_field_of_view == 75
+    lb.run(5.0)
+    mark2 = len(lb.c2s.log)
+    lb.run(3.0)
+    assert not any(f is not None for f in _fovs(lb, mark2))    # acknowledged: not resent
+    assert any(f is not None for f in _fovs(lb, mark))
+    assert lb.client.set_field_of_view(75)                               # unchanged: nothing goes out
+    mark3 = len(lb.c2s.log)
+    lb.run(3.0)
+    assert not any(f is not None for f in _fovs(lb, mark3))
+    assert lb.client.set_field_of_view(1000)
+    lb.run(10, until=lambda: lb.server.client_field_of_view == 179)
+    assert lb.server.client_field_of_view == 179
+
+
+def test_field_of_view_repeats_while_packets_are_lost():
+    lb = Loopback(seed=13)
+    _connected(lb)
+    lb.c2s.loss = 1.0
+    mark = len(lb.c2s.log)
+    assert lb.client.set_field_of_view(60)
+    lb.run(3.0)
+    assert sum(1 for f in _fovs(lb, mark) if f == 60) >= 2
+    lb.c2s.loss = 0.0
+    lb.run(10, until=lambda: lb.server.client_field_of_view == 60)
+    assert lb.server.client_field_of_view == 60
+
+
+def test_field_of_view_before_the_control_object_is_sent_and_kept_across_a_control_change():
+    link = connected_link()
+    assert link.set_field_of_view(100)
+    out = link.poll(1.1)
+    assert out and _fov_of(out[0]) == 100
+    link = _own_link()
+    link.set_field_of_view(55)
+    link.control_index = -1
+    assert link._fov == 55

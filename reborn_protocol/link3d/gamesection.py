@@ -15,7 +15,7 @@ Client to server::
     3 x f32 position of the control object (zeros before one exists)
     flag -> int12 ghost index of the control object
     flag -> own update (GameObject sections; a Camera adds flag mode, flag follow)
-    flag -> int8 field of view
+    flag -> int8 field of view (1..179 degrees)
 
 Camera data is parsed against the existing ghost's state when there is one: the
 GameObject reader's section 7 (movement data) is read only while the state has a

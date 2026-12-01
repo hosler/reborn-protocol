@@ -39,7 +39,7 @@ from .events import (BIGDATA_CHUNK, BIGDATA_START, NET_STRING, REMOTE_COMMAND, T
                      encode_terrain_chunk_event, read_event_list_header, read_event_payload)
 from .gamesection import read_client_game_section, write_server_game_section
 from .ghostmgr import GhostManager
-from .limits import (CLIENT_TEXT_COMPRESSION, MAX_CLIENT_EVENTS_PER_PACKET, MAX_CLIENT_INFLATE_BURST,
+from .limits import (CLIENT_TEXT_COMPRESSION, MAX_FIELD_OF_VIEW, MAX_CLIENT_EVENTS_PER_PACKET, MAX_CLIENT_INFLATE_BURST,
                      MAX_CLIENT_INFLATE_PER_S, MAX_CLIENT_TEXT_BYTES, MAX_CLIENT_TEXT_INFLATED, MAX_COMMAND_ARGS,
                      MAX_COORDINATE, MAX_DATAGRAM_BYTES, MAX_IN_FLIGHT, MAX_OUT_EVENTS, MAX_PENDING_EVENTS,
                      MAX_WRITE_BITS, TERRAIN_REQUEST_BITS)
@@ -240,6 +240,8 @@ class ServerLink:
         #: The bytes to send for this connect request, and again for a repeated one.
         self.accept = accept_packet(self.connect_sequence)
         self.state = ServerLinkState.LINKED
+        #: The field of view (degrees, 1..179) the client last reported; 0 until it sends one.
+        self.client_field_of_view = 0
         self.stats = ServerLinkStats()
         self.tags: List[str] = [""] * 32
 
@@ -671,6 +673,8 @@ class ServerLink:
     # -- the client's game section and events ----------------------------------
 
     def _apply_client_state(self, cg: Any, own: GameObjectState, now: float) -> None:
+        if cg.fov is not None and cg.fov > 0:
+            self.client_field_of_view = min(cg.fov, MAX_FIELD_OF_VIEW)
         if self._mission.control is not Control.DELIVERED or self._player_ghost is None:
             return  # before the control object the client sends zeros and an echo of its shape
         if cg.camera and cg.control_index == self._ghosts.index_of(("camera",)):

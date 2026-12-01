@@ -73,3 +73,6 @@ MAX_CLIENT_INFLATE_BURST = 1 << 19
 TERRAIN_REQUEST_BITS = 256 * 32
 #: World coordinate limit a client's reported position must stay inside.
 MAX_COORDINATE = 1.0e6
+#: The client game section's field of view, whole degrees (link-spec 2.5 step 5: 1..179).
+MIN_FIELD_OF_VIEW = 1
+MAX_FIELD_OF_VIEW = 179
