@@ -16,8 +16,15 @@ held events, BigData transfers and terrain requests are capped (:mod:`.limits`);
 server writes stays under 16384 bits per event and per ghost payload. Rate limiting by address
 belongs to the endpoint (it can call :func:`~.server_handshake.prevalidate_oob` first).
 
-Pacing: one data packet per 50 ms when there is something to send, one per second when idle, never
-more than one datagram per ``poll`` instant, never more than 30 data packets unacknowledged.
+Pacing: one data packet per 50 ms (400 bytes) when there is something to send, one per second when idle,
+never more than 30 data packets unacknowledged. A client that asks for a rate in a data packet (the
+update delay and packet size of the engine family's rate-changed block, 10 bits each; the real 5.12
+client asks 32 ms / 450 bytes once, as its "max rate") is served at that rate once the first packet of
+ours was acknowledged, clamped to :data:`MIN_DELAY_MS`..:data:`MAX_DELAY_MS` and
+:data:`MIN_PACKET_BYTES`..:data:`MAX_PACKET_BYTES`. A host that polls more slowly than the negotiated
+interval gets up to :data:`MAX_BURST` datagrams per ``poll``, never more than the schedule allows. A
+client that asks for nothing, or any client before its first acknowledgement, gets exactly 400 bytes per
+50 ms and one datagram per ``poll``.
 
 Modified port of the per-client server logic of ``g3dmini.py`` (Apache-2.0, see NOTICE at the
 repository root; upstream file: third-party/Graal_analysis/graal3d/examples/g3dmini/g3dmini.py).
@@ -42,7 +49,7 @@ from .ghostmgr import GhostManager
 from .limits import (CLIENT_TEXT_COMPRESSION, MAX_FIELD_OF_VIEW, MAX_CLIENT_EVENTS_PER_PACKET, MAX_CLIENT_INFLATE_BURST,
                      MAX_CLIENT_INFLATE_PER_S, MAX_CLIENT_TEXT_BYTES, MAX_CLIENT_TEXT_INFLATED, MAX_COMMAND_ARGS,
                      MAX_COORDINATE, MAX_DATAGRAM_BYTES, MAX_IN_FLIGHT, MAX_OUT_EVENTS, MAX_PENDING_EVENTS,
-                     MAX_WRITE_BITS, TERRAIN_REQUEST_BITS)
+                     MAX_SERVER_DATAGRAM_BYTES, MAX_WRITE_BITS, TERRAIN_REQUEST_BITS)
 from .mission import PHASE1_ACK, PHASE2_ACK, Control, MissionServer, Phase
 from .objects import (CameraState, GameObjectState, SkyState, SunState, TerrainBlockState, Vec3,
                       full_game_object_mask, section_bit, write_camera_update, write_game_object_update,
@@ -60,7 +67,20 @@ SILENCE_TIMEOUT_S = 30.0
 FIRST_DATA_TIMEOUT_S = 10.0
 #: The datagram budget the ghost section works to (bytes) and the share events may use of it.
 PACKET_BYTES = 400
-EVENT_BUDGET_BITS = int(PACKET_BYTES * 8 * 0.6)
+EVENT_SHARE = 0.6
+EVENT_BUDGET_BITS = int(PACKET_BYTES * 8 * EVENT_SHARE)
+#: What a client may negotiate. The engine family derives the delay as 1024 / rate with 1..32 packets a
+#: second to the client and clamps the packet size to 100..450 (the reference notes
+#: third-party/Graal_analysis/torque/stock-tge-reference-mbg-2026-11-25.md:50-52 and
+#: third-party/Graal_analysis/graal3d/torque-engine-4x.md:113-117). The wire fields are int10 each
+#: (third-party/Graal_analysis/torque/udp-session.md:228-235). Our own ceiling on top is
+#: ``MAX_SERVER_DATAGRAM_BYTES`` (1200), not reached because the engine clamp is lower.
+MIN_DELAY_MS = 32
+MAX_DELAY_MS = 1023
+MIN_PACKET_BYTES = 100
+MAX_PACKET_BYTES = 450
+#: Datagrams one ``poll`` may return when the host polls slower than the negotiated interval.
+MAX_BURST = 2
 #: Terrain chunk events kept queued ahead of the sender at any time.
 TERRAIN_QUEUE_AHEAD = 24
 #: Terrain requests answered per link (a repeated request would re-stream 256 chunks).
@@ -252,6 +272,15 @@ class ServerLink:
                                        InflateBudget(MAX_CLIENT_INFLATE_PER_S, MAX_CLIENT_INFLATE_BURST))
         self._mission = MissionServer(hold_cap_s)
         self._ghosts = GhostManager(OBJECT_IDS, budget_bytes=PACKET_BYTES)
+        # Negotiated send rate (see the module docstring): what the client asked in its "current" and
+        # "max" rate fields, and the pacing in force.
+        self._ask_current: Optional[Tuple[int, int]] = None
+        self._ask_max: Optional[Tuple[int, int]] = None
+        self._send_interval = SEND_INTERVAL_S
+        self._packet_bytes = PACKET_BYTES
+        self._acked_once = False
+        self._rate_frozen = False
+        self._due = now
         self._events: Deque[ServerEvent] = deque()
         self._out: List[bytes] = []
         self._scene: Optional[Scene] = None
@@ -316,6 +345,35 @@ class ServerLink:
     def terrain_pending(self) -> int:
         """Terrain chunk events not yet delivered (queued or in flight)."""
         return len(self._terrain_todo) + len(self._terrain_seqs)
+
+    @property
+    def ghost_creates_waiting(self) -> int:
+        """Ghost creates accepted and not yet written to a datagram."""
+        return self._ghosts.creates_waiting
+
+    @property
+    def ghost_updates_waiting(self) -> int:
+        """Ghost updates (sections changed on a ghost the client has) not yet written."""
+        return self._ghosts.updates_waiting
+
+    @property
+    def ghost_deletes_waiting(self) -> int:
+        return self._ghosts.deletes_waiting
+
+    @property
+    def events_pending(self) -> int:
+        """Guaranteed events queued or in flight."""
+        return len(self._sender.pending)
+
+    @property
+    def send_interval_s(self) -> float:
+        """Seconds between data packets while busy, as negotiated (0.05 until the client asks)."""
+        return self._send_interval
+
+    @property
+    def packet_bytes(self) -> int:
+        """The datagram budget in force, bytes (400 until the client asks)."""
+        return self._packet_bytes
 
     # -- public API: scene ----------------------------------------------------
 
@@ -594,6 +652,9 @@ class ServerLink:
             self._emit(MissionProgress("started"))
 
     def _on_notified(self, delivered: List[SentPacket], lost: List[SentPacket]) -> None:
+        if delivered and not self._acked_once:
+            self._acked_once = True
+            self._apply_rate()
         for p in delivered:
             self._ghosts.notify(p.seq, True)
             for e in p.events:
@@ -611,10 +672,8 @@ class ServerLink:
     def _read_body(self, r: BitReader, now: float) -> None:
         # Nothing of the packet is applied unless the game section and both event lists parse.
         try:
-            if r.flag():  # current rate
-                r.bits(20)
-            if r.flag():  # max rate
-                r.bits(20)
+            ask_current = (r.bits(10), r.bits(10)) if r.flag() else None  # update delay ms, packet bytes
+            ask_max = (r.bits(10), r.bits(10)) if r.flag() else None
             own = (self._player_ghost.state.copy() if self._player_ghost is not None else GameObjectState())
             cam_index = self._ghosts.index_of(("camera",)) if self._camera_ghost is not None and self._accept_camera_reports else None
             cg = read_client_game_section(
@@ -624,6 +683,13 @@ class ServerLink:
             loose, held = self._read_event_sections(r)
         except DecodeError as e:
             raise EventFramingError(str(e)) from e
+        if (ask_current is not None or ask_max is not None) and not self._rate_frozen:
+            # Honoured once: the first rate block of an accepted data packet, then frozen for the life of
+            # the link (the real client sends it only in its first packet; an off-path forger that lands
+            # one packet must not be able to re-pace the link). Later blocks are parsed and ignored.
+            self._rate_frozen = True
+            self._ask_current, self._ask_max = ask_current, ask_max
+            self._apply_rate()
         self._apply_client_state(cg, own, now)
         for ev in loose:
             self._deliver(ev, now)
@@ -631,6 +697,19 @@ class ServerLink:
             self._receiver.hold(seq, ev)
         for ev in self._receiver.pop_ready():
             self._deliver(ev, now)
+
+    def _apply_rate(self) -> None:
+        """Turn the client's asks into the pacing: the slower delay and the smaller size of the fields it
+        sent, clamped. Nothing is honoured before one of our packets was acknowledged (a spoofed address
+        gets the default pacing), and a client that asked nothing keeps the default."""
+        asks = [a for a in (self._ask_current, self._ask_max) if a is not None]
+        if not asks or not self._acked_once:
+            return
+        delay = max(MIN_DELAY_MS, min(MAX_DELAY_MS, max(a[0] for a in asks)))
+        size = max(MIN_PACKET_BYTES, min(MAX_PACKET_BYTES, MAX_SERVER_DATAGRAM_BYTES, min(a[1] for a in asks)))
+        self._send_interval = delay / 1000.0
+        self._packet_bytes = size
+        self._ghosts.set_budget_bytes(size)
 
     def _read_event_sections(self, r: BitReader) -> Tuple[List[Any], List[Tuple[int, Any]]]:
         count = 0
@@ -805,17 +884,30 @@ class ServerLink:
             return []
         self._drive_mission(now)
         busy = self._busy()
-        interval = SEND_INTERVAL_S if busy else KEEPALIVE_S
+        interval = self._send_interval if busy else KEEPALIVE_S
         since = now - self._last_send
         if len(self._pk.in_flight) >= MAX_IN_FLIGHT:
-            if self._ack_due and since >= SEND_INTERVAL_S:
+            if self._ack_due and since >= self._send_interval:
                 return self._send_ack(now)
             if since >= KEEPALIVE_S:
                 return self._send_ack(now)
             return []
-        if since >= interval:
+        if busy and interval < SEND_INTERVAL_S:
+            # A negotiated rate faster than the default: keep a schedule so a host that polls every 50 ms
+            # still gets the average rate. Lag is capped, a stalled link restarts at ``now``, and at most
+            # MAX_BURST datagrams leave in one poll.
+            if since > 2 * SEND_INTERVAL_S:
+                self._due = now
+            out: List[bytes] = []
+            while len(out) < MAX_BURST and now >= self._due and len(self._pk.in_flight) < MAX_IN_FLIGHT:
+                out.append(self._data_packet(now))
+                self._due = max(self._due + interval, now - (SEND_INTERVAL_S - interval))
+            if out:
+                return out
+        elif since >= interval:
+            self._due = now
             return [self._data_packet(now)]
-        if self._ack_due and since >= SEND_INTERVAL_S:
+        if self._ack_due and since >= self._send_interval:
             return self._send_ack(now)
         return []
 
@@ -882,7 +974,7 @@ class ServerLink:
         write_server_game_section(w, control, camera, None)
         w.flag(False)  # no unguaranteed events
         # Events may use the whole budget when no ghost entry is waiting.
-        budget = EVENT_BUDGET_BITS if self._ghosts.pending() else PACKET_BYTES * 8
+        budget = int(self._packet_bytes * 8 * EVENT_SHARE) if self._ghosts.pending() else self._packet_bytes * 8
         sent = self._sender.pack(w, EVENT_IDS, self._oldest_in_flight_event(), budget)
         w.flag(False)  # end of the guaranteed events
         self._ghosts.write(w, seq)

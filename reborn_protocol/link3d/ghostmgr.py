@@ -121,6 +121,22 @@ class GhostManager:
         names = set(class_names)
         return all(s.created for s in self._by_key.values() if s.obj.class_name in names)
 
+    @property
+    def creates_waiting(self) -> int:
+        return len(self._creates)
+
+    @property
+    def updates_waiting(self) -> int:
+        return len(self._updates)
+
+    @property
+    def deletes_waiting(self) -> int:
+        return len(self._deletes)
+
+    def set_budget_bytes(self, budget_bytes: int) -> None:
+        """The byte budget the next datagrams work to (the hard datagram cap is unchanged)."""
+        self.budget_bits = max(1, min(int(budget_bytes), MAX_SERVER_DATAGRAM_BYTES)) * 8
+
     def pending(self) -> bool:
         return bool(self._creates or self._updates or self._deletes)
 
