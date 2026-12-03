@@ -17,8 +17,18 @@ reborn_protocol/link3d/ contains modified ports of third-party code and data.
      common/cpp/graal3dengine/src/world.cpp          -> link3d/objects.py, ghosts.py
      common/cpp/graal3dengine/render/terrain.cpp     -> link3d/terrain.py (chunk
                                                         decoder and encoder only)
+     common/cpp/graal3dengine/render/replicate.cpp   -> link3d/replicate.py (R250
+                                                        generator and the cell
+                                                        placement; no renderer)
+     common/cpp/graal3dengine/src/world.cpp (readReplicatorUpdate)
+                                                     -> link3d/objects.py (the
+                                                        replicator reader and its
+                                                        writer)
    Test vectors in tests/fixtures/link3d_vectors.json come from the same
    project's tests/vectors.hpp and from the Graal_analysis notes (below).
+   tests/fixtures/link3d_replicate_vectors.json holds the output of running the
+   upstream replicate.cpp and world.cpp (R250 words, cell counts, placements, and
+   the bytes of the replicator update that upstream's render_test.cpp builds).
    Changes: translated to Python; sans-IO structure (no sockets or clocks);
    bounds checks and caps on every read and table; a decode error type instead
    of zero-fill on overrun; guaranteed events that fail to decode still advance

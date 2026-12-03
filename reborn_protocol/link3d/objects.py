@@ -5,8 +5,10 @@ owns (copy it first when a failed read must not leave a half update) and
 raises :class:`DecodeError` on a truncated stream.
 
 Classes decoded: GameObject (13 guarded sections), Camera, Sun, Sky,
-TerrainBlock, WaterBlock. Other classes (fxSunLight, the replicators, ...) are
-kept raw by the ghost layer and skipped by their length.
+TerrainBlock, WaterBlock, and the three replicators (DynamicShapeReplicator,
+DynamicGrassReplicator, DynamicGrass: a GameObject update, then one shared part).
+Other classes (fxSunLight, ...) are kept raw by the ghost layer and skipped by
+their length.
 
 Modified port of ``world.cpp`` of the third-party 3D engine reproduction
 (Apache-2.0, see NOTICE at the repository root; upstream file: third-party/graal-client-repro/common/cpp/graal3dengine/src/world.cpp).
@@ -622,6 +624,187 @@ def write_water_block_update(w: BitWriter, wb: WaterBlockState) -> None:
     check_write_size(w)
 
 
+# -- Replicators (DynamicShapeReplicator, DynamicGrassReplicator, DynamicGrass) -------
+
+#: The three classes that share one update reader.
+REPLICATOR_CLASSES = ("DynamicShapeReplicator", "DynamicGrassReplicator", "DynamicGrass")
+#: Pseudo section bit of the ghost writer's mask: the replicator's own part follows the GameObject sections.
+REPLICATOR_PART = 1 << 16
+#: Bounds of the wire fields (plain int8 counts; signed int16 box corners; signed int8 slope and surface type).
+MAX_REPLICATOR_BYTE = 255
+MAX_REPLICATOR_BOX = 32767
+MAX_REPLICATOR_SIGNED8 = 127
+#: Floats the replicator writer accepts (the reader takes any 32 bits; the placement module sanitises).
+MAX_REPLICATOR_FLOAT = 1.0e6
+
+
+@dataclass
+class ReplicatorState:
+    """A replicator ghost: its GameObject state and the replicator's own part.
+
+    Layout and field meanings: third-party/Graal_analysis/torque/replicators-512.md (the real 5.12
+    reader, read from the binary), cross-checked against ``readReplicatorUpdate`` of the third-party
+    engine reproduction. Values are kept as the wire gives them; the client's clamps (radius 1 to 64
+    cells, counts 0 to 20 per cell, 0 to 100 for the grass classes) are applied by :mod:`.replicate`.
+    """
+
+    object: GameObjectState = field(default_factory=GameObjectState)
+    init: bool = False                      # a replicator part has been read
+    position: Vec3 = (0.0, 0.0, 0.0)
+    rotation: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)   # quaternion x, y, z, w
+    seed: int = 0                           # int32
+    shape_files: str = ""                   # comma separated shape (or, for grass, texture) names
+    radius: int = 0                         # plain int8, grid cells
+    min_objects: int = 0                    # plain int8
+    max_objects: int = 0                    # plain int8
+    box_min: Tuple[int, int, int] = (0, 0, 0)    # signed int16 each, world units
+    box_max: Tuple[int, int, int] = (0, 0, 0)
+    scale_min: Vec3 = (0.0, 0.0, 0.0)
+    scale_max: Vec3 = (0.0, 0.0, 0.0)
+    rotate_min: Vec3 = (0.0, 0.0, 0.0)      # degrees
+    rotate_max: Vec3 = (0.0, 0.0, 0.0)
+    offset_z: float = 0.0
+    allow_terrain: bool = False
+    allow_interiors: bool = False
+    allow_statics: bool = False
+    allow_water: bool = False
+    allow_water_surface: bool = False
+    allowed_slope: int = 0                  # signed int8, degrees
+    align_to_terrain: bool = False
+    terrain_alignment: Vec3 = (0.0, 0.0, 0.0)
+    surface_exclusion: bool = False
+    surface_type: int = 0                   # signed int8 (0 to 31 name a terrain material)
+    hide: bool = False
+
+    def copy(self) -> "ReplicatorState":
+        return replace(self, object=self.object.copy())
+
+
+def _read_signed(r: BitReader, n: int) -> int:
+    """A sign flag (1 = negative) then an ``n - 1`` bit magnitude."""
+    negative = r.flag()
+    m = r.bits(n - 1)
+    return -m if negative else m
+
+
+def _write_signed(w: BitWriter, v: int, n: int) -> None:
+    w.flag(v < 0)
+    w.bits(abs(v), n - 1)
+
+
+def _read_ivec(r: BitReader) -> Tuple[int, int, int]:
+    return (_read_signed(r, 16), _read_signed(r, 16), _read_signed(r, 16))
+
+
+def read_replicator_update(r: BitReader, s: ReplicatorState) -> int:
+    """A whole GameObject update, then the replicator part (a 0 first flag ends the update).
+
+    Returns the GameObject sections carried. Every field is fixed width except ``shape_files`` (a
+    pstring, at most 510 characters): there is no count on the wire to bound.
+    """
+    got = read_game_object_update(r, s.object)
+    if not r.flag():
+        return got
+    s.init = True
+    s.position = _vec(r)
+    x, y, z = r.f32(), r.f32(), r.f32()
+    ww = 1.0 - x * x - y * y - z * z
+    w = math.sqrt(ww) if ww > 0 else 0.0
+    s.rotation = (x, y, z, -w if r.flag() else w)
+    seed = r.u32()
+    s.seed = seed - (1 << 32) if seed & 0x80000000 else seed
+    s.shape_files = r.pstring()
+    s.radius = r.bits(8)
+    s.min_objects = r.bits(8)
+    s.max_objects = r.bits(8)
+    s.box_min = _read_ivec(r)
+    s.box_max = _read_ivec(r)
+    s.scale_min = _vec(r)
+    s.scale_max = _vec(r)
+    s.rotate_min = _vec(r)
+    s.rotate_max = _vec(r)
+    s.offset_z = r.f32()
+    s.allow_terrain = r.flag()
+    s.allow_interiors = r.flag()
+    s.allow_statics = r.flag()
+    s.allow_water = r.flag()
+    s.allow_water_surface = r.flag()
+    s.allowed_slope = _read_signed(r, 8)
+    s.align_to_terrain = r.flag()
+    s.terrain_alignment = _vec(r)
+    s.surface_exclusion = r.flag()
+    s.surface_type = _read_signed(r, 8)
+    s.hide = r.flag()
+    return got
+
+
+def validate_replicator_state(s: ReplicatorState) -> None:
+    """Raise ``ValueError`` for a state the writer would not put on the wire."""
+    ints = (s.radius, s.min_objects, s.max_objects)
+    if any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= MAX_REPLICATOR_BYTE for v in ints):
+        raise ValueError("replicator radius and counts are integers 0..%d" % MAX_REPLICATOR_BYTE)
+    for v in (*s.box_min, *s.box_max):
+        if isinstance(v, bool) or not isinstance(v, int) or abs(v) > MAX_REPLICATOR_BOX:
+            raise ValueError("replicator box corners are integers within +-%d" % MAX_REPLICATOR_BOX)
+    for v in (s.allowed_slope, s.surface_type):
+        if isinstance(v, bool) or not isinstance(v, int) or abs(v) > MAX_REPLICATOR_SIGNED8:
+            raise ValueError("replicator slope and surface type are integers within +-%d" % MAX_REPLICATOR_SIGNED8)
+    if isinstance(s.seed, bool) or not isinstance(s.seed, int) or not -(1 << 31) <= s.seed < (1 << 31):
+        raise ValueError("replicator seed is a signed 32-bit integer")
+    if len(s.box_min) != 3 or len(s.box_max) != 3:
+        raise ValueError("replicator boxes have three components")
+    floats = (*s.position, *s.rotation[:3], *s.scale_min, *s.scale_max, *s.rotate_min, *s.rotate_max, s.offset_z,
+              *s.terrain_alignment)
+    for x in floats:
+        if not math.isfinite(x) or abs(x) > MAX_REPLICATOR_FLOAT:
+            raise ValueError("a replicator float is non-finite or out of range")
+    x, y, z, qw = s.rotation
+    ww = 1.0 - x * x - y * y - z * z
+    if abs(qw) != (math.sqrt(ww) if ww > 0 else 0.0):
+        raise ValueError("replicator rotation is not canonical (w must be sqrt(1-x^2-y^2-z^2) up to sign)")
+    if len(s.shape_files.encode("latin-1", "replace")) > MAX_TEXTURE_LIST_BYTES:
+        raise ValueError("replicator shape list too long")
+
+
+def write_replicator_update(w: BitWriter, s: ReplicatorState, sections: int = -1) -> None:
+    """The GameObject sections named by ``sections`` (bit 0 = section 1), then the replicator part
+    when ``sections`` has :data:`REPLICATOR_PART`. The default (-1) names every section and the part.
+    A create uses ``full_game_object_mask(s.object) | REPLICATOR_PART``.
+
+    The exact mirror of :func:`read_replicator_update`; a state the reader could not return is
+    refused with ``ValueError``.
+    """
+    validate_replicator_state(s)
+    write_game_object_update(w, s.object, sections & ((1 << 13) - 1))
+    if not w.flag(bool(sections & REPLICATOR_PART)):
+        return
+    _write_vec(w, s.position)
+    x, y, z, qw = s.rotation
+    w.f32(x)
+    w.f32(y)
+    w.f32(z)
+    w.flag(qw < 0)
+    w.u32(s.seed & 0xFFFFFFFF)
+    w.pstring(s.shape_files)
+    w.bits(s.radius, 8)
+    w.bits(s.min_objects, 8)
+    w.bits(s.max_objects, 8)
+    for v in (*s.box_min, *s.box_max):
+        _write_signed(w, v, 16)
+    for vec in (s.scale_min, s.scale_max, s.rotate_min, s.rotate_max):
+        _write_vec(w, vec)
+    w.f32(s.offset_z)
+    for b in (s.allow_terrain, s.allow_interiors, s.allow_statics, s.allow_water, s.allow_water_surface):
+        w.flag(b)
+    _write_signed(w, s.allowed_slope, 8)
+    w.flag(s.align_to_terrain)
+    _write_vec(w, s.terrain_alignment)
+    w.flag(s.surface_exclusion)
+    _write_signed(w, s.surface_type, 8)
+    w.flag(s.hide)
+    check_write_size(w)
+
+
 #: Object classes this module decodes, by the name the connect accept gives.
 DECODERS = {
     "GameObject": (GameObjectState, lambda r, s: read_game_object_update(r, s)),
@@ -630,4 +813,5 @@ DECODERS = {
     "Sky": (SkyState, lambda r, s: read_sky_update(r, s)),
     "TerrainBlock": (TerrainBlockState, lambda r, s: read_terrain_block_update(r, s)),
     "WaterBlock": (WaterBlockState, lambda r, s: read_water_block_update(r, s)),
+    **{name: (ReplicatorState, lambda r, s: read_replicator_update(r, s)) for name in REPLICATOR_CLASSES},
 }

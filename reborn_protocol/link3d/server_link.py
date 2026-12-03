@@ -53,11 +53,13 @@ from .limits import (CLIENT_TEXT_COMPRESSION, MAX_FIELD_OF_VIEW, MAX_CLIENT_EVEN
 from .mission import PHASE1_ACK, PHASE2_ACK, Control, MissionServer, Phase
 from .objects import (CameraState, GameObjectState, SkyState, SunState, TerrainBlockState, Vec3,
                       full_game_object_mask, section_bit, write_camera_update, write_game_object_update,
-                      write_sky_update, write_sun_update, write_terrain_block_update, write_water_block_update)
+                      write_sky_update, write_sun_update, write_terrain_block_update, write_water_block_update,
+                      REPLICATOR_PART, ReplicatorState, write_replicator_update)
 from .packets import PT_ACK, PT_DATA, PT_PING, PacketState, SentPacket, read_header, write_header
 from . import textproto
 from .scene import (FLAG_PLAYER, CompiledTerrain, Scene, SceneObject, clean_text, clean_vec, facing, finite,
-                    PreparedObject, WaterSpec, object_state, prepare_object, validate_scene, validate_water, water_state)
+                    PreparedObject, ReplicatorSpec, WaterSpec, object_state, prepare_object, replicator_state, validate_replicator,
+                    validate_scene, validate_water, water_state)
 from .server_handshake import EVENT_CLASSES, EVENT_IDS, OBJECT_IDS, accept_packet
 
 # Timing, seconds.
@@ -218,6 +220,21 @@ class _WholeGhost:
         self._writer(w, self.state)
 
 
+class _ReplicatorGhost:
+    """A replicator: a create carries every section and the replicator part; an update carries the
+    changed GameObject sections and, when any replicator field changed, the part."""
+
+    def __init__(self, class_name: str, state: ReplicatorState) -> None:
+        self.class_name = class_name
+        self.state = state
+
+    def full_mask(self) -> int:
+        return full_game_object_mask(self.state.object) | REPLICATOR_PART
+
+    def write(self, w: BitWriter, mask: int) -> None:
+        write_replicator_update(w, self.state, mask)
+
+
 def diff_sections(old: GameObjectState, new: GameObjectState) -> int:
     """The GameObject sections whose values differ."""
     m = 0
@@ -238,6 +255,11 @@ def diff_sections(old: GameObjectState, new: GameObjectState) -> int:
     if old.flags != new.flags:
         m |= section_bit(13)
     return m
+
+
+def without_object(s: ReplicatorState) -> ReplicatorState:
+    """``s`` without its GameObject part: what the replicator section of an update would carry."""
+    return replace(s, object=GameObjectState())
 
 
 def _finite_vec(v: Vec3, limit: float = MAX_COORDINATE) -> bool:
@@ -292,6 +314,7 @@ class ServerLink:
         self._sun_ghost: Optional[_WholeGhost] = None
         self._sky_ghost: Optional[_WholeGhost] = None
         self._waters: Dict[Hashable, _WholeGhost] = {}
+        self._replicators: Dict[Hashable, _ReplicatorGhost] = {}
         self._terrain_todo: Deque[Tuple[int, int]] = deque()
         self._terrain_seqs: Set[int] = set()
         self._terrain_requests = 0
@@ -389,6 +412,7 @@ class ServerLink:
             self._scene = scene
             self._sync_sun_sky(scene)
             self._sync_waters(scene.waters)
+            self._sync_replicators(scene.replicators)
             keep = {o.key for o in scene.objects}
             for key in [k for k in self._objects if k not in keep]:
                 self.remove_object(key)
@@ -415,6 +439,7 @@ class ServerLink:
         self._ghosts.add(("camera",), self._camera_ghost)
         self._sync_sun_sky(scene)
         self._sync_waters(scene.waters)
+        self._sync_replicators(scene.replicators)
         for o in scene.objects:
             self.upsert_object(o)
 
@@ -464,6 +489,58 @@ class ServerLink:
         for key in [k for k in self._waters if self._ghosts.index_of(("water", k)) is None]:
             del self._waters[key]
         return len(self._waters)
+
+    # -- replicators (ground cover; layout from the 5.12 binary notes, see ReplicatorSpec) ----
+
+    def _sync_replicators(self, specs: List[ReplicatorSpec]) -> None:
+        keep = {k.key for k in specs}
+        for key in [k for k in self._replicators if k not in keep]:
+            self.remove_replicator(key)
+        for k in specs:
+            self.upsert_replicator(k)
+
+    def upsert_replicator(self, spec: ReplicatorSpec) -> bool:
+        """Add a replicator (a create), or send an update when its state changed. False when refused
+        (ghost table full). Raises ``ValueError`` for a malformed spec, before anything changes. A kind
+        change is a new ghost (the class is part of the create)."""
+        validate_replicator(spec)
+        st = replicator_state(spec)
+        key = ("replicator", spec.key)
+        g = self._replicators.get(spec.key)
+        if g is not None and self._ghosts.index_of(key) is None:
+            del self._replicators[spec.key]
+            g = None
+        if g is not None and g.class_name != spec.kind:
+            self.remove_replicator(spec.key)
+            g = None
+        if g is None:
+            g = _ReplicatorGhost(spec.kind, st)
+            if self._ghosts.add(key, g) is None:
+                return False
+            self._replicators[spec.key] = g
+            return True
+        mask = diff_sections(g.state.object, st.object)
+        if without_object(g.state) != without_object(st):
+            mask |= REPLICATOR_PART
+        g.state = st
+        if mask:
+            self._ghosts.mark(key, mask)
+        return True
+
+    def remove_replicator(self, key: Hashable) -> None:
+        if self._replicators.pop(key, None) is not None:
+            self._ghosts.remove(("replicator", key))
+
+    def replicator_created(self, key: Hashable) -> bool:
+        """The client acknowledged the create of this replicator."""
+        return self._ghosts.is_created(("replicator", key))
+
+    @property
+    def replicator_count(self) -> int:
+        """The replicators actually ghosted (one the ghost manager dropped is not counted)."""
+        for key in [k for k in self._replicators if self._ghosts.index_of(("replicator", k)) is None]:
+            del self._replicators[key]
+        return len(self._replicators)
 
     @property
     def ghost_write_errors(self) -> int:

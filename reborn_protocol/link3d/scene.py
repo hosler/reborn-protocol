@@ -16,7 +16,9 @@ from typing import Any, Dict, Hashable, List, Optional, Sequence, Tuple
 
 from .limits import (MAX_CHAT_BYTES, MAX_COORDINATE, MAX_NAME_BYTES, MAX_NICKNAME_BYTES, MAX_SHAPE_BYTES,
                      MAX_SQUARE_SIZE, MIN_SQUARE_SIZE, MAX_TEXTURE_LIST_BYTES)
-from .objects import (MAX_WATER_FLOAT, MAX_WATER_LIQUID_TYPE, GameObjectState, Vec3, WaterBlockState, f32_round)
+from .objects import (MAX_REPLICATOR_BOX, MAX_REPLICATOR_FLOAT, MAX_REPLICATOR_SIGNED8, MAX_WATER_FLOAT,
+                      MAX_WATER_LIQUID_TYPE, REPLICATOR_CLASSES, GameObjectState, ReplicatorState, Vec3,
+                      WaterBlockState, f32_round)
 from .terrain import GRID, StreamChunk, TerrainBuildError, heightmap_to_chunks, write_heights_info
 
 FLAG_PLAYER = 0x08 | 0x40  # solid and collision, as a real client's own object
@@ -202,6 +204,57 @@ class WaterSpec:
         return cls(key, position=(x, y, surface - depth), extent=(size_x, size_y, depth), **kw)
 
 
+#: Replicators one scene may hold.
+MAX_REPLICATORS = 16
+#: Longest shape-list string of a replicator, and of one name in it.
+MAX_REPLICATOR_LIST_CHARS = 255
+MAX_REPLICATOR_NAME_CHARS = 64
+
+
+@dataclass
+class ReplicatorSpec:
+    """One replicator the host wants clients to grow ground cover from. ``key`` is the host's id.
+
+    ``kind`` is ``DynamicShapeReplicator`` (copies of the shapes named in ``shape_files``) or one
+    of the grass classes (flat cards textured from the names). ``radius`` is in 8-unit cells (the
+    client clamps it to 1..64), the counts per cell (0..20 for shapes, 0..100 for grass). The box is
+    in world units and bounds where cover grows. Cover follows the client's own object, not the
+    replicator's position.
+
+    EVIDENCE CLASS: the wire layout is read from the 5.12 client binary (replicators-512.md) and
+    agrees with the third-party engine reproduction, but no real client has been shown bytes from
+    this server code (see :func:`~.objects.write_replicator_update`).
+    """
+
+    key: Hashable
+    kind: str = "DynamicShapeReplicator"
+    name: str = "Replicator"
+    position: Vec3 = (0.0, 0.0, 0.0)
+    seed: int = 0
+    shape_files: str = ""
+    radius: int = 8
+    min_objects: int = 1
+    max_objects: int = 1
+    box_min: Tuple[int, int, int] = (-512, -512, -1000)
+    box_max: Tuple[int, int, int] = (512, 512, 1000)
+    scale_min: Vec3 = (1.0, 1.0, 1.0)
+    scale_max: Vec3 = (1.0, 1.0, 1.0)
+    rotate_min: Vec3 = (0.0, 0.0, 0.0)
+    rotate_max: Vec3 = (0.0, 0.0, 360.0)
+    offset_z: float = 0.0
+    allow_terrain: bool = True
+    allow_interiors: bool = False
+    allow_statics: bool = False
+    allow_water: bool = False
+    allow_water_surface: bool = False
+    allowed_slope: int = 90
+    align_to_terrain: bool = False
+    terrain_alignment: Vec3 = (0.0, 0.0, 1.0)
+    surface_exclusion: bool = False
+    surface_type: int = -1
+    hide: bool = False
+
+
 @dataclass
 class Scene:
     terrain: Optional[TerrainSpec] = None
@@ -209,6 +262,7 @@ class Scene:
     sky: Optional[SkySpec] = None
     objects: List[SceneObject] = field(default_factory=list)
     waters: List[WaterSpec] = field(default_factory=list)
+    replicators: List[ReplicatorSpec] = field(default_factory=list)
     spawn: Vec3 = (0.0, 0.0, 1.0)
     camera_offset: Vec3 = (0.0, -5.0, 2.0)
     player_shape: str = ""
@@ -348,6 +402,73 @@ def water_state(k: WaterSpec) -> WaterBlockState:
         specular_power=f(k.specular_power), ignore_terrain=k.ignore_terrain)
 
 
+def validate_replicator(k: ReplicatorSpec) -> None:
+    """Raise ``ValueError`` for a replicator spec the server would not write: an unknown class, a
+    non-finite or out-of-range number, a wrong tuple length, a name list with a path or odd characters."""
+    try:
+        hash(k.key)
+    except TypeError:
+        raise ValueError("a replicator key must be hashable") from None
+    if k.kind not in REPLICATOR_CLASSES:
+        raise ValueError("replicator kind must be one of %s" % ", ".join(REPLICATOR_CLASSES))
+    _text("replicator name", k.name)
+    if len(k.name) > MAX_REPLICATOR_NAME_CHARS:
+        raise ValueError("replicator name is too long")
+    _text("replicator shape_files", k.shape_files)
+    if len(k.shape_files) > MAX_REPLICATOR_LIST_CHARS:
+        raise ValueError("replicator shape_files is longer than %d characters" % MAX_REPLICATOR_LIST_CHARS)
+    for part in k.shape_files.split(","):
+        if not set(part.strip(" \t")) <= _TEXTURE_CHARS or ".." in part:
+            raise ValueError("replicator shape_files holds letters, digits, '_', '-', '.' and commas only")
+    for what in ("position", "scale_min", "scale_max", "rotate_min", "rotate_max", "terrain_alignment"):
+        _numbers("replicator " + what, getattr(k, what), 3)
+        if any(abs(c) > MAX_REPLICATOR_FLOAT for c in getattr(k, what)):
+            raise ValueError("replicator %s is out of range" % what)
+    _number("replicator offset_z", k.offset_z)
+    if abs(k.offset_z) > MAX_REPLICATOR_FLOAT:
+        raise ValueError("replicator offset_z is out of range")
+    _numbers("replicator box_min", k.box_min, 3, integer=True)
+    _numbers("replicator box_max", k.box_max, 3, integer=True)
+    if any(abs(c) > MAX_REPLICATOR_BOX for c in (*k.box_min, *k.box_max)):
+        raise ValueError("replicator box corners are within +-%d" % MAX_REPLICATOR_BOX)
+    limit = 20 if k.kind == "DynamicShapeReplicator" else 100
+    for n, lo, hi in (("radius", 1, 64), ("min_objects", 0, limit), ("max_objects", 0, limit)):
+        v = getattr(k, n)
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            raise ValueError("replicator %s must be an integer %d..%d" % (n, lo, hi))
+    for n in ("allowed_slope", "surface_type"):
+        v = getattr(k, n)
+        if isinstance(v, bool) or not isinstance(v, int) or abs(v) > MAX_REPLICATOR_SIGNED8:
+            raise ValueError("replicator %s must be an integer within +-%d" % (n, MAX_REPLICATOR_SIGNED8))
+    if isinstance(k.seed, bool) or not isinstance(k.seed, int) or not -(1 << 31) <= k.seed < (1 << 31):
+        raise ValueError("replicator seed must be a signed 32-bit integer")
+    for n in ("allow_terrain", "allow_interiors", "allow_statics", "allow_water", "allow_water_surface",
+              "align_to_terrain", "surface_exclusion", "hide"):
+        if not isinstance(getattr(k, n), bool):
+            raise ValueError("replicator %s must be a bool" % n)
+
+
+def replicator_state(k: ReplicatorSpec) -> ReplicatorState:
+    """The canonical wire state of ``k`` (floats rounded to 32 bit), so a write-then-read round trip
+    returns it exactly. The GameObject part carries the name and position, no shape."""
+    validate_replicator(k)
+    f = f32_round
+    pos = tuple(f(c) for c in k.position)
+    obj = GameObjectState(name=clean_text(k.name, MAX_NAME_BYTES), position=pos,  # type: ignore[arg-type]
+                          has_transform=True)
+    return ReplicatorState(
+        object=obj, init=True, position=pos, rotation=(0.0, 0.0, 0.0, 1.0),  # type: ignore[arg-type]
+        seed=k.seed, shape_files=k.shape_files, radius=k.radius, min_objects=k.min_objects,
+        max_objects=k.max_objects, box_min=tuple(k.box_min), box_max=tuple(k.box_max),  # type: ignore[arg-type]
+        scale_min=tuple(f(c) for c in k.scale_min), scale_max=tuple(f(c) for c in k.scale_max),  # type: ignore[arg-type]
+        rotate_min=tuple(f(c) for c in k.rotate_min), rotate_max=tuple(f(c) for c in k.rotate_max),  # type: ignore[arg-type]
+        offset_z=f(k.offset_z), allow_terrain=k.allow_terrain, allow_interiors=k.allow_interiors,
+        allow_statics=k.allow_statics, allow_water=k.allow_water, allow_water_surface=k.allow_water_surface,
+        allowed_slope=k.allowed_slope, align_to_terrain=k.align_to_terrain,
+        terrain_alignment=tuple(f(c) for c in k.terrain_alignment),  # type: ignore[arg-type]
+        surface_exclusion=k.surface_exclusion, surface_type=k.surface_type, hide=k.hide)
+
+
 def validate_sun(k: SunSpec) -> None:
     _text("sun name", k.name)
     _numbers("sun direction", k.direction, 3)
@@ -384,6 +505,14 @@ def validate_scene(sc: Scene) -> None:
         if k.key in keys:
             raise ValueError("duplicate water key %r" % (k.key,))
         keys.add(k.key)
+    if len(sc.replicators) > MAX_REPLICATORS:
+        raise ValueError("a scene holds at most %d replicators" % MAX_REPLICATORS)
+    rkeys = set()
+    for k in sc.replicators:
+        validate_replicator(k)
+        if k.key in rkeys:
+            raise ValueError("duplicate replicator key %r" % (k.key,))
+        rkeys.add(k.key)
     t = sc.terrain
     if t is not None and not MIN_SQUARE_SIZE <= t.square_size <= MAX_SQUARE_SIZE:
         raise ValueError("terrain square size outside %d..%d" % (MIN_SQUARE_SIZE, MAX_SQUARE_SIZE))

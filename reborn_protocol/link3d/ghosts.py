@@ -12,6 +12,13 @@ The first update of an index is its create and carries the whole state.
 Every payload is skipped by its length whatever its class, so a class this
 package does not decode is kept raw (``Ghost.raw``/``Ghost.bit_length``).
 
+A decoded payload is read through the packet's reader window, which shares the previous-string buffer of the
+prefix-compressed strings (``pstring``). A replicator payload (DynamicShapeReplicator, DynamicGrassReplicator,
+DynamicGrass) is now decoded, so its strings feed that buffer for the ghosts after it in the same packet; the
+raw skip it had before did not. That is right for the 5.12 layout, whose reader shares one buffer across the
+packet. A payload that fails to decode leaves the table unchanged and is counted (``bad_ghost_payloads`` in
+the link statistics); the next ghost is still read, the framing being the payload's declared bit length.
+
 Modified port of the ghost handling of the third-party 3D engine
 reproduction (Apache-2.0, see NOTICE at the repository root; upstream file: third-party/graal-client-repro/common/cpp/graal3dengine/src/link.cpp and third-party/graal-client-repro/common/cpp/graal3dengine/src/world.cpp).
 """
