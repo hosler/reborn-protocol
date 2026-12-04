@@ -84,6 +84,30 @@ def test_the_lazy_generator_gives_the_eager_streams_draw_for_draw(seed):
         assert r.next() == next(ref)
 
 
+def test_the_table_fill_matches_the_eager_streams_over_ten_thousand_seeds():
+    """Seeds from the whole int32 range and the edges, streams from 1 to 300 draws (across the fill at draw 40
+    and the register wrap), drawn through ``next`` and through the inlined ``unit`` alike."""
+    rng = random.Random(250)
+    seeds = [0, 1, -1, 2147483647, -2147483648, 2147483646, 16807] + [rng.randint(-(1 << 31), (1 << 31) - 1) for _ in range(9993)]
+    for n, seed in enumerate(seeds):
+        r, ref = rep.R250(seed), _eager_r250(seed)
+        for k in range(rng.choice((39, 40, 41, 60, 120, 250, 251, 300)) if n % 3 == 0 else rng.randint(1, 100)):
+            want = next(ref)
+            if (n + k) % 2:
+                assert r.next() == want, (seed, k)
+            else:
+                assert r.unit() == rep._f32(want / 2147483648.0), (seed, k)
+
+
+def test_a_cell_whose_stream_fills_the_table_is_charged_for_it():
+    s = dataclasses.replace(_LATE, min_objects=30, max_objects=30)
+    cheap = dataclasses.replace(_LATE, min_objects=2, max_objects=2)
+    _, big = rep.place_cell("DynamicGrass", s, 4, 4, _flat)
+    _, small = rep.place_cell("DynamicGrass", cheap, 4, 4, _flat)
+    assert big >= rep.FILL_WORK + 30 and small < rep.FILL_WORK
+    assert rep.MIN_STEP_BUDGET >= 1 + rep.MAX_GRASS_COUNT + rep.FILL_WORK
+
+
 # -- the per-cell primitive ----------------------------------------------------------------------
 
 @pytest.mark.parametrize("e", ENTRIES, ids=IDS)
@@ -452,3 +476,95 @@ def test_a_garbage_replicator_payload_through_the_link_is_counted_once_and_the_n
     link.datagram_received(server_data_packet(1, 0, ghosts=[(1, rep_cls, garbage), (2, obj, good)]), 1.0)
     assert link.stats.bad_ghost_payloads == 1
     assert 1 not in link.ghosts and link.ghosts[2].state.name == "after"
+
+
+# -- per-cell reads and change tracking for a renderer -----------------------------------------------------
+
+def _settled(budget=400, **kw):
+    cover = rep.CoverSet()
+    cover.update("k", "DynamicShapeReplicator", dataclasses.replace(_LATE, **kw), lambda n: True)
+    ctl = (100.0, 100.0, 0.0)
+    while not cover.step(ctl, _flat, budget).finished:
+        pass
+    return cover, ctl
+
+
+def _apply(held, ch):
+    if ch.full:
+        held.clear()
+    held.update(ch.added)
+    for cell in ch.dropped:
+        held.pop(cell, None)
+
+
+def test_cover_set_cells_is_a_live_read_only_view_of_the_placers_cells():
+    cover, _ = _settled()
+    view = cover.cells("k")
+    assert len(view) == 49 and all(isinstance(v, tuple) for v in view.values())
+    with pytest.raises(TypeError):
+        view[(0, 0)] = ()
+    with pytest.raises(KeyError):
+        cover.cells("nope")
+    cover.step((100.0 + 8, 100.0, 0.0), _flat, 400)
+    assert len(view) == 49 and set(view) == set(cover.cells("k"))   # the same live mapping, now moved on
+
+
+def test_walking_one_cell_reports_exactly_the_edge_cells():
+    cover, ctl = _settled()
+    r0 = cover.revision
+    ch = cover.changed("k", 0)
+    assert ch.full and len(ch.added) == 49 and ch.revision == r0
+    assert cover.changed("k", r0) == rep.CellChanges(r0, False, {}, ())
+    while not cover.step((ctl[0] + 8, ctl[1], 0.0), _flat, 400).finished:
+        pass
+    ch = cover.changed("k", r0)
+    assert not ch.full and ch.revision == cover.revision > r0
+    cx = int(ctl[0] / 8 + 0.5)
+    cy = int(ctl[1] / 8 + 0.5)
+    assert set(ch.added) == {(cx + 4, y) for y in range(cy - 3, cy + 4)}
+    assert set(ch.dropped) == {(cx - 3, y) for y in range(cy - 3, cy + 4)}
+    assert all(ch.added[c] == cover.cells("k")[c] for c in ch.added)
+
+
+def test_applying_the_changes_keeps_a_consumers_copy_equal_to_the_placers_cells():
+    cover, ctl = _settled()
+    held, seen = {}, 0
+    rng = random.Random(4)
+    x, y = ctl[0], ctl[1]
+    for n in range(300):
+        x += rng.choice((-8, 0, 8, 100))
+        y += rng.choice((-8, 0, 8))
+        cover.step((x, y, 0.0), _flat, rng.choice((101, 400)))
+        if n % 3 == 0:
+            ch = cover.changed("k", seen)
+            seen = ch.revision
+            _apply(held, ch)
+            assert held == dict(cover.cells("k"))
+
+
+def test_a_restart_reports_everything():
+    cover, ctl = _settled()
+    seen = cover.revision
+    cover.update("k", "DynamicShapeReplicator", dataclasses.replace(_LATE, seed=9), lambda n: True)
+    cover.step(ctl, _flat, 400)
+    ch = cover.changed("k", seen)
+    assert ch.full and ch.dropped == ()
+    cover.invalidate()
+    ch = cover.changed("k", ch.revision)
+    assert ch.full and len(ch.added) == 0
+    cover.update("k", "DynamicGrass", _LATE)                        # another class: a new placer
+    assert cover.changed("k", ch.revision).full
+
+
+def test_an_undrained_consumer_does_not_grow_memory_and_is_told_to_rebuild():
+    cover, ctl = _settled(radius=3, min_objects=0, max_objects=0, box_min=(-32767,) * 3, box_max=(32767,) * 3)
+    placer = cover._placers["k"]
+    x = ctl[0]
+    for _ in range(3000):                                          # 3000 cell moves, 14 cell events each
+        x += 8
+        cover.step((x, ctl[1], 0.0), _flat, 400)
+        assert len(placer._log_revs) <= rep.CHANGE_LOG_MAX and len(placer._log_cells) == len(placer._log_revs)
+    ch = cover.changed("k", 0)
+    assert ch.full and len(ch.added) == 49 and cover.revision > 10 * rep.CHANGE_LOG_MAX
+    near = cover.revision - 10                                     # a consumer only a few events behind is not
+    assert not cover.changed("k", near).full

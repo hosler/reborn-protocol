@@ -36,8 +36,10 @@ from __future__ import annotations
 
 import math
 import struct
+from bisect import bisect_right
 from dataclasses import dataclass
-from typing import Callable, Dict, Hashable, Iterator, List, Optional, Tuple
+from types import MappingProxyType
+from typing import Callable, Dict, Hashable, Iterator, List, Mapping, NamedTuple, Optional, Tuple
 
 from .objects import MAX_REPLICATOR_FLOAT, ReplicatorState
 
@@ -57,6 +59,10 @@ MAX_GRASS_COUNT = 100
 GRASS_CARD = 0.6
 #: Lift of a grass card above the ground, against depth fighting (the port's own value).
 GRASS_LIFT = 0.02
+#: Work units charged to a cell whose stream passed 40 draws and so completed its 250-word table (about 65 us on the
+#: development machine, against about 5 us for a ground test): a seeding is cheap for a cell of a few draws and not
+#: for a long one, and the budget counts time, not calls.
+FILL_WORK = 14
 #: Terrain ray height range.
 RAY_TOP = 2000.0
 RAY_BOTTOM = -2000.0
@@ -70,8 +76,12 @@ def _i32(v: int) -> int:
     return v - (1 << 32) if v & 0x80000000 else v
 
 
+_F32 = struct.Struct("<f")
+_PACK_F32, _UNPACK_F32 = _F32.pack, _F32.unpack
+
+
 def _f32(x: float) -> float:
-    return struct.unpack("<f", struct.pack("<f", x))[0]
+    return _UNPACK_F32(_PACK_F32(x))[0]
 
 
 _PM_MOD = 2147483647
@@ -83,6 +93,10 @@ _PM_LOW = _PM_POW[1:251]
 _PM_HIGH = _PM_POW[251:501]
 #: The 32 words the seeding forces a top bit onto: (mask, msb) for word 7j + 3.
 _FORCE = [(0xFFFFFFFF >> j, 0x80000000 >> j) for j in range(32)]
+#: The same by word index: (mask, msb) for the 32 forced words, ``None`` for the rest.
+_FORCE_AT: List[Optional[Tuple[int, int]]] = [None] * 250
+for _j, _f in enumerate(_FORCE):
+    _FORCE_AT[7 * _j + 3] = _f
 
 
 class R250:
@@ -94,6 +108,7 @@ class R250:
         s = _i32(s)
         self._i = 0
         self._draws = 0
+        self.filled = False                          # the lazy table was completed in one pass (see :meth:`_fill`)
         if 0 < s < _PM_MOD:
             # Park-Miller is s -> 16807 s mod (2^31 - 1); the port's Schrage form gives the same value for
             # every s in 1..2^31-2, so word k of the table is a power times the seed. A cell that draws a
@@ -122,6 +137,19 @@ class R250:
             self._buf[k] = w
         return w
 
+    def _fill(self) -> None:
+        """The words not yet derived, all at once (what :meth:`_word` gives one by one: the same value, the same
+        forced top bit on word 7j + 3; a word already drawn from and overwritten keeps its value)."""
+        s, m = self._seed, _PM_MOD
+        buf, low, high, forced = self._buf, _PM_LOW, _PM_HIGH, _FORCE_AT
+        for k in range(250):
+            if buf[k] is None:
+                w = (low[k] * s % m) | (0x80000000 if high[k] * s % m > 0x40000000 else 0)  # type: ignore[operator]
+                f = forced[k]
+                buf[k] = w if f is None else (w & f[0]) | f[1]
+        self._seed = None
+        self.filled = True
+
     @staticmethod
     def _seed_stepwise(s: int):
         """The port's own Park-Miller loop with C int32 arithmetic (the edge seeds the table does not cover)."""
@@ -146,9 +174,7 @@ class R250:
             n = self._word(i) ^ self._word(j)
             self._draws += 1
             if self._draws == 40:                    # a long draw: materialise the rest in one pass
-                for k in range(250):
-                    self._word(k)
-                self._seed = None
+                self._fill()
         else:
             n = self._buf[i] ^ self._buf[j]          # type: ignore[operator]
         self._buf[i] = n
@@ -157,7 +183,13 @@ class R250:
 
     def unit(self) -> float:
         """``next() / 2^31`` in [0, 1), as a 32-bit float."""
-        return _f32(self.next() / 2147483648.0)
+        if self._seed is not None:
+            return _f32(self.next() / 2147483648.0)
+        buf, i = self._buf, self._i                  # the table is complete: next() inlined (the hot path of a long stream)
+        n = buf[i] ^ buf[i - 147 if i >= 147 else i + 103]    # type: ignore[operator]
+        buf[i] = n
+        self._i = 0 if i == 249 else i + 1
+        return _UNPACK_F32(_PACK_F32((n >> 1) / 2147483648.0))[0]
 
 
 def cell_seed(seed: int, cx: int, cy: int) -> int:
@@ -290,8 +322,8 @@ class _Params:
         self.rmin, self.rmax = _vec(s.rotate_min), _vec(s.rotate_max)
         self.smin, self.smax = _vec(s.scale_min, 1.0), _vec(s.scale_max, 1.0)
         self.offset = _num(s.offset_z)
-        #: Most work one cell can cost: its seeding and one ground test per copy.
-        self.max_cell_work = 1 + self.hi
+        #: Most work one cell can cost: its seeding, the table fill of a long stream and one ground test per copy.
+        self.max_cell_work = 1 + self.hi + FILL_WORK
 
 
 def _ground_ok(s: ReplicatorState, ground: Ground, x: float, y: float) -> Optional[float]:
@@ -312,7 +344,7 @@ def _ground_ok(s: ReplicatorState, ground: Ground, x: float, y: float) -> Option
 
 
 def _cell(p: _Params, cx: int, cy: int, ground: Ground) -> Tuple[list, int]:
-    """The instances of one cell and the work it cost (one unit for the cell, one per ground test).
+    """The instances of one cell and the work it cost (one unit for the cell, one per ground test, :data:`FILL_WORK` more when its stream completed the table).
 
     The block and box are the caller's business. A cell with a count of 0 builds no generator."""
     if not p.active or p.hi == 0:
@@ -342,9 +374,9 @@ def _cell(p: _Params, cx: int, cy: int, ground: Ground) -> Tuple[list, int]:
             if not p.have(names[idx]):
                 continue                             # a name we cannot load still takes its draws
             out.append(ShapeInstance(px, py, z + p.offset, names[idx], idx, (tx, ty, tz), (sx, sy, sz)))
-        return out, work
+        return out, work + (FILL_WORK if r.filled else 0)
     if count <= 0:
-        return out, work
+        return out, work + (FILL_WORK if r.filled else 0)
     cols = max(1, min(16, int(math.sqrt(count))))
     rows = min(16, count // cols)
     for k in range(cols * rows):
@@ -364,7 +396,7 @@ def _cell(p: _Params, cx: int, cy: int, ground: Ground) -> Tuple[list, int]:
             continue
         r.unit()                                     # the tilt draw (the port keeps it at zero tilt)
         out.append(GrassInstance(px, py, z + p.offset + GRASS_LIFT, mat, sx, sy, yaw))
-    return out, work
+    return out, work + (FILL_WORK if r.filled else 0)
 
 
 def place_cell(class_name: str, s: ReplicatorState, cx: int, cy: int, ground: Ground,
@@ -421,12 +453,14 @@ def place_grass(s: ReplicatorState, control: Tuple[float, float, float], ground:
 
 # -- incremental placement -------------------------------------------------------------------------------
 
-#: A step's budget is raised to this: the most one cell can cost (a seeding and 100 grass pieces), so a
+#: A step's budget is raised to this: the most one cell can cost (a seeding, a table fill and 100 grass pieces), so a
 #: cell is never started that cannot finish inside the budget.
-MIN_STEP_BUDGET = 1 + MAX_GRASS_COUNT
-#: Measured worst case (16 replicators at radius 64 with maximum counts, control object moving a cell per step):
-#: about 0.5 ms median and 2.3 ms at the 99th percentile per step on the development machine.
-DEFAULT_STEP_BUDGET = 200
+MIN_STEP_BUDGET = 1 + MAX_GRASS_COUNT + FILL_WORK
+#: A unit is about 4 to 6 us on the development machine (a ground test; a long stream's table fill is charged as
+#: :data:`FILL_WORK`). A full-budget step, 16 grass replicators with the control object walking 5 m/s at 60 steps/s
+#: (garbage collector off): radius 5 with 9-12 pieces per cell 1.3 ms median, 1.6 ms max; radius 4 with 40-60
+#: pieces per cell 0.8 ms median, 1.1 ms max (collector on: up to about 3 ms).
+DEFAULT_STEP_BUDGET = 250
 
 
 def _minus(lo: int, hi: int, olo: int, ohi: int) -> List[Tuple[int, int]]:
@@ -487,6 +521,35 @@ def _placement_key(s: ReplicatorState) -> tuple:
             s.hide)
 
 
+#: Cell changes one placer remembers for a consumer that reads :meth:`ReplicatorPlacer.changed`; past this the oldest
+#: half is forgotten and a consumer that far behind is told to rebuild (so a consumer that never reads costs a
+#: bounded amount of memory).
+CHANGE_LOG_MAX = 4096
+
+
+class _Clock:
+    """The revision counter a cover set shares with its placers."""
+
+    __slots__ = ("n",)
+
+    def __init__(self) -> None:
+        self.n = 0
+
+
+class CellChanges(NamedTuple):
+    """What changed in one placer since a revision. ``revision`` is the value to pass next time.
+
+    ``full`` False: ``added`` maps each cell added or replaced to its instances (a tuple, empty for a cell
+    without copies) and ``dropped`` lists the cells that left; apply both. ``full`` True (the placer restarted, or
+    the consumer fell more than :data:`CHANGE_LOG_MAX` events behind): forget every cell held for this placer, then
+    take ``added`` (every cell now held, the live mapping: read it at once) and ignore ``dropped`` (empty)."""
+
+    revision: int
+    full: bool
+    added: Mapping[Tuple[int, int], Tuple]
+    dropped: Tuple[Tuple[int, int], ...]
+
+
 #: The value of every cell without copies: one shared immutable object, so 266,000 empty cells are not 266,000
 #: garbage-collector-tracked lists (collector pauses of 10 ms and more landed inside steps).
 _NO_CELL: Tuple = ()
@@ -497,14 +560,19 @@ class ReplicatorPlacer:
 
     ``step(control, ground, budget, room)`` drops the cells that left the block, then adds the cells that
     entered it, nearest to the control cell first (ring by ring), doing at most ``budget`` units of work:
-    a cell visited, a cell seeded and a ground test are one unit each. Memory is the cells of one block
+    a cell visited, a cell seeded and a ground test are one unit each (a cell whose stream is long enough to complete
+    its table costs :data:`FILL_WORK` more). Memory is the cells of one block
     (at most 129 x 129) and at most ``room`` instances. A state whose placement fields changed restarts it
     (:meth:`set_state`).
     """
 
     def __init__(self, class_name: str, state: ReplicatorState,
-                 loaded: Optional[Callable[[str], bool]] = None) -> None:
+                 loaded: Optional[Callable[[str], bool]] = None, *, _clock: Optional[_Clock] = None) -> None:
         self.class_name = class_name
+        self._clock = _clock if _clock is not None else _Clock()
+        self._log_revs: List[int] = []     # the change log: revision and cell of each event, oldest first
+        self._log_cells: List[Tuple[int, int]] = []
+        self._floor = 0                    # a consumer at a revision below this must rebuild
         self._state = state.copy()
         self._loaded = loaded
         self._params = _Params(class_name, self._state, self._have)
@@ -525,7 +593,44 @@ class ReplicatorPlacer:
             return ()
         return tuple(bool(self._have(n)) for n in self._params.names)
 
+    @property
+    def revision(self) -> int:
+        """The revision of the latest change (shared with the other placers of one :class:`CoverSet`)."""
+        return self._clock.n
+
+    def _note(self, cell: Tuple[int, int]) -> None:
+        clock = self._clock
+        clock.n += 1
+        self._log_revs.append(clock.n)
+        self._log_cells.append(cell)
+        if len(self._log_revs) > CHANGE_LOG_MAX:
+            half = CHANGE_LOG_MAX // 2
+            self._floor = self._log_revs[half - 1]
+            del self._log_revs[:half]
+            del self._log_cells[:half]
+
+    def changed(self, since: int) -> CellChanges:
+        """The cells added, replaced or dropped after revision ``since`` (``0`` for the first look). Cost is
+        proportional to the changes, not to the cells held."""
+        if since < self._floor:
+            return CellChanges(self._clock.n, True, MappingProxyType(self.cells), ())
+        start = bisect_right(self._log_revs, since)
+        added: Dict[Tuple[int, int], Tuple] = {}
+        dropped: Dict[Tuple[int, int], None] = {}
+        for cell in self._log_cells[start:]:
+            inst = self.cells.get(cell)
+            if inst is None:
+                added.pop(cell, None)
+                dropped[cell] = None
+            else:
+                dropped.pop(cell, None)
+                added[cell] = inst
+        return CellChanges(self._clock.n, False, added, tuple(dropped))
+
     def _restart(self) -> None:
+        self._clock.n += 1                 # everything changed: every consumer rebuilds
+        self._floor = self._clock.n
+        del self._log_revs[:], self._log_cells[:]
         self.cells.clear()
         self.count = 0
         self.capped = False
@@ -607,6 +712,7 @@ class ReplicatorPlacer:
             inst = self.cells.get(cell)
             if inst is not None and (rect is None or not (rect[0] <= cell[0] <= rect[1] and rect[2] <= cell[1] <= rect[3])):
                 del self.cells[cell]
+                self._note(cell)
                 self.count -= len(inst)
                 self.capped = False
                 room += len(inst)
@@ -642,6 +748,7 @@ class ReplicatorPlacer:
             self._held = None
             self.capped = False
             self.cells[cell] = inst                       # an empty cell is still done (all share one ``()``)
+            self._note(cell)
             self.count += len(inst)
             room -= len(inst)
             if left <= 0:
@@ -677,6 +784,7 @@ class CoverSet:
         self.max_instances = max(0, int(max_instances))
         self._placers: Dict[Hashable, ReplicatorPlacer] = {}
         self._turn = 0
+        self._clock = _Clock()
 
     def __len__(self) -> int:
         return len(self._placers)
@@ -690,12 +798,30 @@ class CoverSet:
         """Add a replicator, or give it its new state (a changed placement field restarts its cells)."""
         p = self._placers.get(key)
         if p is None or p.class_name != class_name:
-            self._placers[key] = ReplicatorPlacer(class_name, state, loaded)
+            self._clock.n += 1                       # a consumer of this key sees a restart
+            self._placers[key] = ReplicatorPlacer(class_name, state, loaded, _clock=self._clock)
         else:
             p.set_state(state, loaded)
 
     def remove(self, key: Hashable) -> None:
-        self._placers.pop(key, None)
+        if self._placers.pop(key, None) is not None:
+            self._clock.n += 1
+
+    @property
+    def revision(self) -> int:
+        """Counts every cell added, dropped or restarted, and every placer added or removed, over all placers."""
+        return self._clock.n
+
+    def cells(self, key: Hashable) -> Mapping[Tuple[int, int], Tuple]:
+        """The cells of one replicator, ``(cx, cy)`` -> tuple of instances (empty for a cell without copies).
+        READ ONLY and live (no copy): it changes as :meth:`step` runs. ``KeyError`` for an unknown key."""
+        return MappingProxyType(self._placers[key].cells)
+
+    def changed(self, key: Hashable, since_revision: int = 0) -> CellChanges:
+        """What changed in one replicator's cells after ``since_revision`` (0 for the first look), as
+        :class:`CellChanges`; pass its ``revision`` next time. Compare :attr:`revision` first to skip the call
+        when nothing changed anywhere. ``KeyError`` for an unknown key."""
+        return self._placers[key].changed(since_revision)
 
     def invalidate(self) -> None:
         for p in self._placers.values():
