@@ -568,3 +568,42 @@ def test_an_undrained_consumer_does_not_grow_memory_and_is_told_to_rebuild():
     assert ch.full and len(ch.added) == 49 and cover.revision > 10 * rep.CHANGE_LOG_MAX
     near = cover.revision - 10                                     # a consumer only a few events behind is not
     assert not cover.changed("k", near).full
+
+
+# -- edge seeds and the full-rebuild snapshot ------------------------------------------------------------
+
+EDGE = 2 ** 31 - 1 - (256 * 13 + 13)       # cell (13, 13) of this state seeds R250 with 2^31 - 1
+
+
+def test_the_edge_seeds_still_match_the_stepwise_streams_and_neither_seeds_slowly():
+    """2^31 - 1 is a fixed point of the loop (built directly); the int32 minimum's first step is an ordinary value
+    (table form). Neither runs the 500 steps, so neither is marked filled."""
+    for seed in (2 ** 31 - 1, -2 ** 31):
+        r, ref = rep.R250(seed), _eager_r250(seed)
+        assert not r.filled
+        assert [r.next() for _ in range(300)] == [next(ref) for _ in range(300)]
+
+
+def test_a_cell_seeded_by_an_edge_value_is_charged_like_any_other_long_cell():
+    s = dataclasses.replace(_LATE, seed=EDGE, min_objects=12, max_objects=12, box_min=(-999,) * 3, box_max=(999,) * 3)
+    _, work = rep.place_cell("DynamicGrass", s, 13, 13, _flat)
+    assert 1 + 12 <= work <= 1 + 12 + rep.FILL_WORK          # a table fill is charged if the stream long enough made one
+
+
+def test_sixteen_edge_seeded_placers_stay_within_the_budget_plus_one_cell():
+    cover = rep.CoverSet()
+    s = dataclasses.replace(_LATE, seed=EDGE, radius=1, min_objects=12, max_objects=12, allow_terrain=True)
+    for k in range(16):
+        cover.update(k, "DynamicGrass", s)
+    r = cover.step((100.0, 100.0, 0.0), _flat, rep.DEFAULT_STEP_BUDGET)
+    assert r.work <= rep.DEFAULT_STEP_BUDGET
+
+
+def test_a_full_rebuild_result_is_a_snapshot_not_a_live_view():
+    cover, ctl = _settled()
+    ch = cover.changed("k", 0)
+    assert ch.full and isinstance(ch.added, dict)
+    held = set(ch.added)
+    for cell in ch.added:                                   # iterate across a step that adds and drops cells
+        cover.step((ctl[0] + 8, ctl[1], 0.0), _flat, 400)
+    assert set(ch.added) == held and set(cover.cells("k")) != held

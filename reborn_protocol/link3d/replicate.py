@@ -89,6 +89,8 @@ _PM_POW = [1]
 for _ in range(500):
     _PM_POW.append(_PM_POW[-1] * 16807 % _PM_MOD)
 
+_PM_INV = pow(16807, -1, _PM_MOD)
+
 _PM_LOW = _PM_POW[1:251]
 _PM_HIGH = _PM_POW[251:501]
 #: The 32 words the seeding forces a top bit onto: (mask, msb) for word 7j + 3.
@@ -97,6 +99,16 @@ _FORCE = [(0xFFFFFFFF >> j, 0x80000000 >> j) for j in range(32)]
 _FORCE_AT: List[Optional[Tuple[int, int]]] = [None] * 250
 for _j, _f in enumerate(_FORCE):
     _FORCE_AT[7 * _j + 3] = _f
+
+
+def _pm_step(s: int) -> int:
+    """One step of the port's Park-Miller loop with C int32 arithmetic."""
+    hi = -(-s // 127773) if s < 0 else s // 127773          # C division truncates toward zero
+    lo = s - hi * 127773
+    s = _i32(16807 * lo - 2836 * hi)
+    if s <= 0:
+        s = _i32(s + 2147483647)
+    return s
 
 
 class R250:
@@ -116,8 +128,20 @@ class R250:
             self._seed: Optional[int] = s
             self._buf: List[Optional[int]] = [None] * 250
             return
-        self._seed = None                            # s == 2^31 - 1 (0 mod the modulus) or the int32 minimum
-        buf, hi_bit = self._seed_stepwise(s)
+        # s == 2^31 - 1 (0 mod the modulus) or the int32 minimum: the first step of the port's loop lands on an
+        # ordinary value s1, and every later word is a power times it, so the table form serves from a seed s0
+        # with 16807 s0 = s1 (mod 2^31 - 1).
+        s1 = _pm_step(s)
+        if 0 < s1 < _PM_MOD:
+            self._seed = s1 * _PM_INV % _PM_MOD
+            self._buf = [None] * 250
+            return
+        self._seed = None
+        if s1 == s:                                  # 2^31 - 1 is a fixed point of the loop: every word is the same
+            buf, hi_bit = [s & 0xFFFFFFFF] * 250, [s > 0x40000000] * 250
+        else:
+            self.filled = True                       # stepwise seeding costs more than a normal one: charged like a fill
+            buf, hi_bit = self._seed_stepwise(s)
         for i in range(250):
             if hi_bit[i]:
                 buf[i] |= 0x80000000
@@ -152,15 +176,11 @@ class R250:
 
     @staticmethod
     def _seed_stepwise(s: int):
-        """The port's own Park-Miller loop with C int32 arithmetic (the edge seeds the table does not cover)."""
+        """The port's own Park-Miller loop with C int32 arithmetic (what the table form does not cover: an edge seed whose first step is not an ordinary value)."""
 
         def pm() -> int:
             nonlocal s
-            hi = -(-s // 127773) if s < 0 else s // 127773          # C division truncates toward zero
-            lo = s - hi * 127773
-            s = _i32(16807 * lo - 2836 * hi)
-            if s <= 0:
-                s = _i32(s + 2147483647)
+            s = _pm_step(s)
             return s
 
         buf = [pm() & 0xFFFFFFFF for _ in range(250)]
@@ -542,7 +562,7 @@ class CellChanges(NamedTuple):
     ``full`` False: ``added`` maps each cell added or replaced to its instances (a tuple, empty for a cell
     without copies) and ``dropped`` lists the cells that left; apply both. ``full`` True (the placer restarted, or
     the consumer fell more than :data:`CHANGE_LOG_MAX` events behind): forget every cell held for this placer, then
-    take ``added`` (every cell now held, the live mapping: read it at once) and ignore ``dropped`` (empty)."""
+    take ``added`` (every cell now held, a snapshot dict made for this call: O(cells), only on a rebuild) and ignore ``dropped`` (empty)."""
 
     revision: int
     full: bool
@@ -613,7 +633,7 @@ class ReplicatorPlacer:
         """The cells added, replaced or dropped after revision ``since`` (``0`` for the first look). Cost is
         proportional to the changes, not to the cells held."""
         if since < self._floor:
-            return CellChanges(self._clock.n, True, MappingProxyType(self.cells), ())
+            return CellChanges(self._clock.n, True, dict(self.cells), ())
         start = bisect_right(self._log_revs, since)
         added: Dict[Tuple[int, int], Tuple] = {}
         dropped: Dict[Tuple[int, int], None] = {}
