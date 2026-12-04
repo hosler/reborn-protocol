@@ -295,11 +295,16 @@ def _ranged(lo: float, hi: float, t: float) -> float:
 Rect = Tuple[int, int, int, int]       # x0, x1, y0, y1 in cell units, both ends inclusive
 
 
-def centre_cell(control: Tuple[float, float, float]) -> Optional[Tuple[int, int]]:
+def centre_cell(control: Tuple[float, float, float], origin_dead_spot: bool = True) -> Optional[Tuple[int, int]]:
     """The cell the block centres on (the control position rounded half up, ``floor(x / 8 + 0.5)``), or
-    ``None`` while the control object's cell (cut toward zero) is (0, 0): nothing grows then."""
+    ``None`` while the control object's cell (cut toward zero) is (0, 0): nothing grows then.
+
+    ``origin_dead_spot=False`` drops that dead spot: the rounding rule applies there too, so the block centres on
+    (0, 0), (1, 0), ... as the control object moves around the origin. The reference client does NOT do this (it
+    grows nothing at all in the origin cell); a renderer may want it where the spawn point is the world origin, so
+    that grass neither is missing at the spawn nor vanishes whenever the player crosses the map centre."""
     x, y = _num(control[0]), _num(control[1])
-    if int(x / CELL) == 0 and int(y / CELL) == 0:
+    if origin_dead_spot and int(x / CELL) == 0 and int(y / CELL) == 0:
         return None
     return math.floor(x / CELL + 0.5), math.floor(y / CELL + 0.5)
 
@@ -433,7 +438,7 @@ def place_cell(class_name: str, s: ReplicatorState, cx: int, cy: int, ground: Gr
 # -- whole placement (tests and tools; NOT for a frame path) --------------------------------------------
 
 def place(class_name: str, s: ReplicatorState, control: Tuple[float, float, float], ground: Ground,
-          loaded: Optional[Callable[[str], bool]] = None) -> list:
+          loaded: Optional[Callable[[str], bool]] = None, *, origin_dead_spot: bool = True) -> list:
     """Every instance of one replicator around ``control`` in one call: shapes for ``DynamicShapeReplicator``,
     flat grass pieces for the other two, nothing otherwise. Cells are visited row by row.
 
@@ -443,7 +448,7 @@ def place(class_name: str, s: ReplicatorState, control: Tuple[float, float, floa
     """
     p = _Params(class_name, s, loaded)
     out: list = []
-    rect = block_rect(s, centre_cell(control))
+    rect = block_rect(s, centre_cell(control, origin_dead_spot))
     if rect is None or not p.active:
         return out
     x0, x1, y0, y1 = rect
@@ -583,12 +588,14 @@ class ReplicatorPlacer:
     a cell visited, a cell seeded and a ground test are one unit each (a cell whose stream is long enough to complete
     its table costs :data:`FILL_WORK` more). Memory is the cells of one block
     (at most 129 x 129) and at most ``room`` instances. A state whose placement fields changed restarts it
-    (:meth:`set_state`).
+    (:meth:`set_state`). ``origin_dead_spot=False`` is as for :class:`CoverSet`: not the reference client's behaviour.
     """
 
     def __init__(self, class_name: str, state: ReplicatorState,
-                 loaded: Optional[Callable[[str], bool]] = None, *, _clock: Optional[_Clock] = None) -> None:
+                 loaded: Optional[Callable[[str], bool]] = None, *, origin_dead_spot: bool = True,
+                 _clock: Optional[_Clock] = None) -> None:
         self.class_name = class_name
+        self.origin_dead_spot = origin_dead_spot
         self._clock = _clock if _clock is not None else _Clock()
         self._log_revs: List[int] = []     # the change log: revision and cell of each event, oldest first
         self._log_cells: List[Tuple[int, int]] = []
@@ -719,7 +726,7 @@ class ReplicatorPlacer:
             self._params = _Params(self.class_name, self._state, self._have)
             self._sig = sig
             self._restart()
-        centre = centre_cell(control)
+        centre = centre_cell(control, self.origin_dead_spot)
         if self._target is False or centre != self._target:
             self._retarget(centre)
         rect = self._rect
@@ -798,9 +805,16 @@ class CoverSet:
         for key, instances in cover.instances(): ...   # draw
 
     Call :meth:`invalidate` when the ground changed (terrain chunks arrived).
+
+    ``origin_dead_spot=False`` grows cover while the control object is in the origin cell as well (see
+    :func:`centre_cell`). That is NOT what the reference client does; it is for a renderer whose world has its
+    spawn point at the origin. Every cell's content is unchanged: cell (0, 0) itself holds what :func:`place_cell`
+    gives it (the reference has no rule that empties it when the block centres elsewhere), and a control object
+    around the origin shifts the block like anywhere else, so crossing the origin does not drop it.
     """
 
-    def __init__(self, max_instances: int = MAX_REPLICAS) -> None:
+    def __init__(self, max_instances: int = MAX_REPLICAS, origin_dead_spot: bool = True) -> None:
+        self.origin_dead_spot = origin_dead_spot
         self.max_instances = max(0, int(max_instances))
         self._placers: Dict[Hashable, ReplicatorPlacer] = {}
         self._turn = 0
@@ -819,7 +833,8 @@ class CoverSet:
         p = self._placers.get(key)
         if p is None or p.class_name != class_name:
             self._clock.n += 1                       # a consumer of this key sees a restart
-            self._placers[key] = ReplicatorPlacer(class_name, state, loaded, _clock=self._clock)
+            self._placers[key] = ReplicatorPlacer(class_name, state, loaded, origin_dead_spot=self.origin_dead_spot,
+                                                  _clock=self._clock)
         else:
             p.set_state(state, loaded)
 

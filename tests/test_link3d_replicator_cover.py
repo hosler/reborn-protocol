@@ -607,3 +607,60 @@ def test_a_full_rebuild_result_is_a_snapshot_not_a_live_view():
     for cell in ch.added:                                   # iterate across a step that adds and drops cells
         cover.step((ctl[0] + 8, ctl[1], 0.0), _flat, 400)
     assert set(ch.added) == held and set(cover.cells("k")) != held
+
+
+# -- the origin dead spot switch ---------------------------------------------------------------------------
+
+_ORIGIN = dataclasses.replace(_LATE, radius=3, min_objects=3, max_objects=3, box_min=(-999,) * 3, box_max=(999,) * 3)
+
+
+def _cells_at(ctl, dead):
+    p = rep.ReplicatorPlacer("DynamicShapeReplicator", _ORIGIN, lambda n: True, origin_dead_spot=dead)
+    _run(p, ctl, _flat, 400)
+    return p
+
+
+def test_the_default_keeps_the_dead_spot_and_the_helpers_agree():
+    assert rep.centre_cell((-0.5, -0.5)) is None and rep.centre_cell((-0.5, -0.5), False) == (0, 0)
+    assert not _cells_at((-0.5, -0.5), True).cells
+    assert rep.place("DynamicShapeReplicator", _ORIGIN, (-0.5, -0.5, 0.0), _flat, lambda n: True) == []
+    assert rep.CoverSet().origin_dead_spot is True
+
+
+def test_without_the_dead_spot_the_origin_cell_grows_like_any_other_centre():
+    p = _cells_at((-0.5, -0.5, 0.0), False)
+    q = _cells_at((8.0, 0.0, 0.0), False)                  # centre cell (1, 0)
+    assert p.finished and len(p.cells) == 49 and p.count > 0
+    shared = set(p.cells) & set(q.cells)
+    assert len(shared) == 42 and all(p.cells[c] == q.cells[c] for c in shared)
+    for c in shared:                                       # per cell exactly what place_cell gives
+        assert list(p.cells[c]) == rep.place_cell("DynamicShapeReplicator", _ORIGIN, c[0], c[1], _flat, lambda n: True)[0]
+    assert (0, 0) in p.cells
+    whole = rep.place("DynamicShapeReplicator", _ORIGIN, (-0.5, -0.5, 0.0), _flat, lambda n: True, origin_dead_spot=False)
+    assert sorted(_key(i) for i in p.instances()) == sorted(_key(i) for i in whole)
+
+
+def test_stepping_across_the_origin_does_not_drop_the_block():
+    p = _cells_at((-20.0, 0.0, 0.0), False)
+    for x in (-12.0, -4.0, -0.5, 0.5, 4.0, 12.0, 20.0):
+        _run(p, (x, 0.0, 0.0), _flat, 400)
+        assert p.finished and len(p.cells) == 49, x
+
+
+def test_the_change_reports_stay_consistent_across_the_origin_with_the_switch_off():
+    cover = rep.CoverSet(origin_dead_spot=False)
+    cover.update("k", "DynamicShapeReplicator", _ORIGIN, lambda n: True)
+    held, seen = {}, 0
+    rng = random.Random(8)
+    x, y = 0.0, 0.0
+    for n in range(300):
+        x += rng.choice((-8, -3, 0, 3, 8, 90))
+        y += rng.choice((-8, 0, 8))
+        if n % 50 == 49:
+            x, y = 0.0, 0.0
+        cover.step((x, y, 0.0), _flat, rng.choice((101, 400)))
+        if n % 3 == 0:
+            ch = cover.changed("k", seen)
+            seen = ch.revision
+            _apply(held, ch)
+            assert held == dict(cover.cells("k"))
